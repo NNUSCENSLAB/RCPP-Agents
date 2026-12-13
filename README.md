@@ -31,7 +31,7 @@ Six agents coordinate task orchestration, environmental perception, suitability 
 Clone the repository to your local machine:
 
 ```bash
-git clone https://github.com/NNUSCENSLAB/RCPP-Agent.git RCPP-Agents
+git clone https://github.com/NNUSCENSLAB/RCPP-Agents.git RCPP-Agents
 cd RCPP-Agents
 ```
 
