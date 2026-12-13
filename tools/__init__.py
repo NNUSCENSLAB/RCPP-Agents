@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Built-in RCPP-Agent tool package.
+"""Built-in RCPP-Agents tool package.
 
 Concrete tool modules register themselves when imported by an agent.  Keeping
 this package initializer lightweight lets data and evaluation utilities import

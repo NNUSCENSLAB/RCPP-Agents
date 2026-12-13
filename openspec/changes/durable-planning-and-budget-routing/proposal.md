@@ -1,6 +1,6 @@
 # Durable planning and measured budget routing
 
-Retain LangGraph and replace the supervisor routing hub with explicit stage edges.
+自研阶段调度器组织业务阶段，SQLite保存运行状态与恢复游标。
 Introduce per-RPS refresh receipts, a resumable human Scene review boundary, and
 model admission based on approved measured quality, cost and latency profiles.
 

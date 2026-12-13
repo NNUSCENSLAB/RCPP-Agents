@@ -28,6 +28,23 @@ class MemoryInferenceTool(BaseTool):
         self._scene_cache: Dict[Tuple[str, str], Tuple[Any, Any, Any]] = {}
         self._semantic_cache: Dict[Tuple[str, str], Tuple[Any, Any]] = {}
 
+    def release(self, kind: MemoryInferenceKind) -> None:
+        caches = {"scene": self._scene_cache, "semantic": self._semantic_cache}
+        cache = caches[kind]
+        if not cache:
+            return
+
+        import gc
+        import torch
+
+        cache.clear()
+        # Accelerate can leave cycles in the model and its attached hooks.
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            logger.info("Released %s model cache; GPU allocation %.2f GiB",
+                        kind, torch.cuda.memory_allocated() / 1024**3)
+
     def run(
         self,
         ctx: Optional[ToolContext] = None,
@@ -43,8 +60,11 @@ class MemoryInferenceTool(BaseTool):
         max_new_tokens: Optional[int] = None,
         max_length: Optional[int] = None,
         shadow_enabled: Optional[bool] = None,
+        batch_size: int = 1,
         **kwargs: Any,
     ) -> None:
+        if type(batch_size) is not int or batch_size < 1:
+            raise ValueError("Inference batch size must be a positive integer.")
         if kind == "scene":
             deployment = get_deployment(
                 "scene",
@@ -58,7 +78,7 @@ class MemoryInferenceTool(BaseTool):
                 deployment.base_model,
                 deployment.adapter_path,
                 self._scene_cache,
-                deployment=deployment,
+                deployment=deployment, batch_size=batch_size,
             )
         elif kind == "semantic":
             deployment = get_deployment(
@@ -75,7 +95,7 @@ class MemoryInferenceTool(BaseTool):
                 self._semantic_cache,
                 max_new_tokens=max_new_tokens or deployment.max_new_tokens,
                 max_length=max_length or deployment.max_length,
-                deployment=deployment,
+                deployment=deployment, batch_size=batch_size,
             )
         else:
             raise ValueError(f"unknown kind: {kind}")
@@ -95,7 +115,7 @@ class MemoryInferenceTool(BaseTool):
                             candidate.base_model,
                             candidate.adapter_path,
                             self._scene_cache,
-                            deployment=candidate,
+                            deployment=candidate, batch_size=batch_size,
                         )
                     else:
                         run_semantic_inference_file(
@@ -106,7 +126,7 @@ class MemoryInferenceTool(BaseTool):
                             self._semantic_cache,
                             max_new_tokens=candidate.max_new_tokens,
                             max_length=candidate.max_length,
-                            deployment=candidate,
+                            deployment=candidate, batch_size=batch_size,
                         )
                     logger.info("Shadow %s output written to %s; it is not merged.", kind, shadow_output)
                 except Exception as exc:

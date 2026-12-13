@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from contextlib import closing
 from pathlib import Path
 import re
@@ -10,6 +11,8 @@ import sqlite3
 from typing import Any, Mapping, Sequence
 
 from rcpp_core.semantic_rules import extract_statistical_summary
+from rcpp_core.postgis_spatial import configured, image_rows
+from rcpp_core.model_registry import SEMANTIC_REASONING_MODEL, get_deployment
 from tools.memory_construction_tool.merge_memory_tool import parse_scene_memory_from_conversations, parse_semantic_memory
 from tools.rcpp_paths import perception_artifact_dir
 
@@ -38,11 +41,28 @@ class TargetedMemoryRefresher:
         if self._inference is None:
             from tools.memory_construction_tool.memory_inference_tool import MemoryInferenceTool
             self._inference = MemoryInferenceTool()
+            if bus := os.environ.get("RCPP_PARALLEL_INFERENCE_DIR"):
+                from rcpp_core.parallel_memory_inference import ParallelMemoryInference
+                self._inference = ParallelMemoryInference(self._inference, bus)
         return self._inference
+
+    def release(self, kind: str) -> None:
+        if self._inference is not None:
+            self._inference.release(kind)
+
+    @property
+    def inference_batches_per_wave(self) -> int:
+        if os.environ.get("RCPP_PARALLEL_INFERENCE_DIR"):
+            return self.inference.batches_per_wave
+        return 1
 
     @staticmethod
     def resolve_image_sources(context: Mapping[str, Any]) -> dict[str, str]:
         """Map historical image basenames to the local files actually used for inference."""
+        if configured():
+            layer = (context.get("tables") or {}).get("bsv_image", "bsv_image")
+            rows = image_rows(str(context["area"]), layer)
+            return {Path(str(path).replace("\\", "/")).name: str(path) for _, path in rows if path}
         db_path = Path(str(context.get("db_path") or ""))
         if not db_path.is_file():
             return {}
@@ -65,7 +85,10 @@ class TargetedMemoryRefresher:
                 from tools.memory_construction_tool.semantic_inference_input_tool import generate_semantic_inference_from_spatialite
                 generate = generate_semantic_inference_from_spatialite
             all_input = input_path.with_name(f"{kind}_refresh_all.json")
-            generate(db_path, all_input, area, context.get("tables") or {})
+            options = {}
+            if kind == "semantic" and "employment_activity_scores" in context:
+                options["employment_activity_scores"] = context["employment_activity_scores"]
+            generate(db_path, all_input, area, context.get("tables") or {}, **options)
             self._prepared[cache_key] = json.loads(all_input.read_text(encoding="utf-8"))
         return self._prepared[cache_key]
 
@@ -86,7 +109,7 @@ class TargetedMemoryRefresher:
     def refresh_scene(self, area: str, rps_ids: list[str], context: Mapping[str, Any],
                       *, rps_records: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
         db_path = Path(str(context.get("db_path") or ""))
-        if not db_path.is_file():
+        if not configured() and not db_path.is_file():
             raise FileNotFoundError(f"SpatiaLite database file not found: {db_path}")
         source_to_rps = {
             Path(str(image).replace("\\", "/")).name: str(row["rps_id"])
@@ -101,9 +124,12 @@ class TargetedMemoryRefresher:
         input_path.write_text(json.dumps(selected, ensure_ascii=False, indent=2), encoding="utf-8")
         if not selected:
             return {}
+        from rcpp_core.task_usage import tool_call
+        tool_call("scene_inference")
         self.inference.run(kind="scene", input_file=str(input_path), output_file=str(output_path),
                            model_key=context.get("model_key"),
                            shadow_enabled=bool(context.get("shadow_enabled", False)),
+                           batch_size=context.get("batch_size", 1),
                            scene_base_model=self.scene_base_model,
                            scene_adapter_path=self.scene_adapter_path)
         output = json.loads(output_path.read_text(encoding="utf-8"))
@@ -117,7 +143,7 @@ class TargetedMemoryRefresher:
 
     def refresh_semantic(self, area: str, rps_ids: list[str], context: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
         db_path = Path(str(context.get("db_path") or ""))
-        if not db_path.is_file():
+        if not configured() and not db_path.is_file():
             raise FileNotFoundError(f"SpatiaLite database file not found: {db_path}")
         target = set(rps_ids)
         input_path, output_path = self._paths(area, context, "semantic")
@@ -155,12 +181,18 @@ class TargetedMemoryRefresher:
         if context.get("rules_only"):
             return rules_only()
         try:
+            from rcpp_core.task_usage import tool_call
+            tool_call("semantic_inference")
             self.inference.run(kind="semantic", input_file=str(input_path), output_file=str(output_path),
                                model_key=context.get("model_key"),
                                shadow_enabled=bool(context.get("shadow_enabled", False)),
+                               batch_size=context.get("batch_size", 1),
                                semantic_base_model=self.semantic_base_model,
                                semantic_adapter_path=self.semantic_adapter_path)
         except Exception:
+            if (context.get("batch_size", 1) > 1 or
+                    get_deployment("semantic", context.get("model_key")).key == SEMANTIC_REASONING_MODEL):
+                raise
             return rules_only()
         output = json.loads(output_path.read_text(encoding="utf-8"))
         refreshed: dict[str, dict[str, Any]] = {}

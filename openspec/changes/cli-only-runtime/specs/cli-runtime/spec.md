@@ -25,7 +25,7 @@ to cached AHP weights.
 - **THEN** the CLI returns a non-zero exit code and records the error in its manifest
 
 ### Requirement: Resumability
-A run MUST use its `run_id` as the LangGraph checkpoint thread identifier.
+运行必须使用run_id关联SQLite运行状态、规划搜索与Agent执行记录。
 
 #### Scenario: A non-terminal checkpoint exists
 - **WHEN** `rcpp plan resume <run-id>` is executed

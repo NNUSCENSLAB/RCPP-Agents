@@ -25,6 +25,16 @@ models/
 *.ckpt
 .idea/
 .vscode/
-/docs/runtime-reliability.md
+/docs/**
+!/docs/**/
+!/docs/**/*.png
+!/docs/**/*.jpg
+!/docs/**/*.jpeg
+!/docs/**/*.svg
+!/docs/**/*.webp
+!/docs/**/*.gif
+!/docs/**/*.tif
+!/docs/**/*.tiff
+!/docs/**/*.drawio
 /RCPP-Agent.md
 /RCPP-Agent项目面试逐字稿.md

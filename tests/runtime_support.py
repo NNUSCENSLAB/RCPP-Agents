@@ -19,7 +19,7 @@ def scene(**overrides):
 
 def semantic(rid):
     return {"rps_id": rid, "functional_zone_type": "mixed", "commuting_flow": "low",
-            "sensitive_constraints": "none", "grid_accessibility": "good"}
+            "sensitive_constraints": "none", "grid_accessibility": "Good: Dist=750m"}
 
 
 class FakeRepository(GraphMemoryRepository):

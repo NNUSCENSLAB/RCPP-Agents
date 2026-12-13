@@ -25,14 +25,18 @@ def evaluate(
     """
     Score charging demand proxy from semantic memory.
     """
-    del scene_memory, context, coordinates, rps_id
+    del scene_memory, coordinates, rps_id
+    evidence = ((semantic_memory.get("rule_facts") or {}).get("evidence") or {})
+    employment = (context or {}).get("employment_activity_score", evidence.get("employment_activity_score"))
+    if employment is not None:
+        score = float(employment)
+        return score, {"method": "relative_employment_activity", "employment_activity_score": score}
     ev_penetration_rate = 0.5407
     avg_charging_energy_kwh = 48.0
     daily_charge_probability = 0.5
     max_demand_for_norm = 10000.0
     commuting_flow_text = semantic_memory.get("commuting_flow", "")
     functional_zone_text = semantic_memory.get("functional_zone_type", "")
-    evidence = ((semantic_memory.get("rule_facts") or {}).get("evidence") or {})
     flow_total = float(evidence.get("total_flow", extract_traffic_total(commuting_flow_text)))
     p_res = int(evidence.get("residential_count_1km", extract_poi_counts(functional_zone_text)[0]))
     p_comm = int(evidence.get("commercial_count_1km", extract_poi_counts(functional_zone_text)[1]))

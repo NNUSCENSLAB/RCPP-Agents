@@ -12,6 +12,22 @@ import re
 from typing import Any, Dict, Mapping, Optional
 
 
+SEMANTIC_REASONING_SYSTEM_PROMPT = (
+    '你负责路侧充电设施规划的语义推理。请根据给定的四类规则标签，'
+    '用一至两句中文说明对充电服务或后续核查有什么意义。保留原有标签的含义，'
+    '将未知信息表述为证据缺口。阶段编号可以用数字表达。'
+    '事实性数值和设施名称只能来自已提供的证据。'
+    '仅返回 JSON 对象 {"semantic_reasoning":"推理内容"}。'
+)
+
+
+def semantic_reasoning_prompt(labels: Mapping[str, str], employment_activity_score=None) -> str:
+    prompt = "根据以下规则标签进行语义推理。\n" + json.dumps(dict(labels), ensure_ascii=False)
+    if employment_activity_score is not None:
+        prompt += f"\n分区相对就业活动强度为 {employment_activity_score:.6g}。通行强度未知。"
+    return prompt
+
+
 def _number(value: Any, default: float = 0.0) -> float:
     try:
         return float(value)
@@ -79,7 +95,8 @@ def derive_semantic_facts(summary: Mapping[str, Any]) -> Dict[str, Any]:
     inflow = _number(traffic.get("total_inflow"))
     outflow = _number(traffic.get("total_outflow"))
     total_flow = inflow + outflow
-    sensitive_total = _sensitive_count(sensitive)
+    employment = summary.get("employment_activity_score")
+    sensitive_total = _sensitive_count(sensitive) if sensitive else None
     grid_km = _number(infrastructure.get("grid_distance_km"), -1.0)
     grid_m: Optional[float] = None if grid_km < 0 else grid_km * 1000.0
 
@@ -92,14 +109,21 @@ def derive_semantic_facts(summary: Mapping[str, Any]) -> Dict[str, Any]:
     else:
         zone = "low_density"
 
-    if total_flow > 100_000:
+    if employment is not None:
+        flow = "unknown"
+        activity_evidence = {"employment_activity_score": employment}
+    elif total_flow > 100_000:
         flow = "high"
     elif total_flow >= 50_000:
         flow = "medium"
     else:
         flow = "low"
+    if employment is None:
+        activity_evidence = {"total_inflow": inflow, "total_outflow": outflow, "total_flow": total_flow}
 
-    if sensitive_total >= 2:
+    if sensitive_total is None:
+        risk = "unknown"
+    elif sensitive_total >= 2:
         risk = "high"
     elif sensitive_total > 0:
         risk = "low"
@@ -130,9 +154,7 @@ def derive_semantic_facts(summary: Mapping[str, Any]) -> Dict[str, Any]:
         "evidence": {
             "residential_count_1km": residential,
             "commercial_count_1km": commercial,
-            "total_inflow": inflow,
-            "total_outflow": outflow,
-            "total_flow": total_flow,
+            **activity_evidence,
             "sensitive_count_100m": sensitive_total,
             "grid_distance_m": grid_m,
         },
@@ -153,10 +175,13 @@ def deterministic_semantic_memory(
         "mixed_functional": "Mixed Functional",
         "low_density": "Low Density",
     }[labels["functional_zone"]]
-    flow_text = {"high": "High Traffic", "medium": "Medium Traffic", "low": "Low Traffic"}[
-        labels["commuting_flow"]
-    ]
-    risk_text = {"high": "High Risk", "low": "Low Risk", "none": "No Risk"}[
+    if "employment_activity_score" in ev:
+        flow_text = "Unknown traffic volume."
+    else:
+        label = {"high": "High Traffic", "medium": "Medium Traffic", "low": "Low Traffic"}[labels["commuting_flow"]]
+        flow_text = (f"{label}: Total: {ev['total_flow']:g}, "
+                     f"Inflow: {ev['total_inflow']:g}, Outflow: {ev['total_outflow']:g}.")
+    risk_text = {"high": "High Risk", "low": "Low Risk", "none": "No Risk", "unknown": "Unknown"}[
         labels["sensitive_risk"]
     ]
     grid_text = {
@@ -168,6 +193,7 @@ def deterministic_semantic_memory(
         "unknown": "Unknown",
     }[labels["grid_accessibility"]]
     distance_text = "unknown" if ev["grid_distance_m"] is None else f"{ev['grid_distance_m']:g}m"
+    sensitive_text = "unknown" if ev["sensitive_count_100m"] is None else f"{ev['sensitive_count_100m']:g}"
     return {
         "rps_id": facts["rps_id"],
         "bsv_image": image,
@@ -175,12 +201,9 @@ def deterministic_semantic_memory(
             f"{zone_text}: $P_{{res}}={ev['residential_count_1km']:g}, "
             f"$P_{{comm}}={ev['commercial_count_1km']:g}."
         ),
-        "commuting_flow": (
-            f"{flow_text}: Total: {ev['total_flow']:g}, "
-            f"Inflow: {ev['total_inflow']:g}, Outflow: {ev['total_outflow']:g}."
-        ),
+        "commuting_flow": flow_text,
         "sensitive_constraints": (
-            f"{risk_text}: Sensitive Count: {ev['sensitive_count_100m']:g}."
+            f"{risk_text}: Sensitive Count: {sensitive_text}."
         ),
         "grid_accessibility": (
             f"{grid_text}: Dist={distance_text}."

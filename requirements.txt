@@ -1,7 +1,6 @@
 langchain-core==1.2.31
 langchain-openai==1.1.14
-langgraph==1.1.6
-langgraph-checkpoint-sqlite==3.0.3
+openai>=1.109,<3
 pydantic==2.10.6
 numpy==1.24.3
 pandas==2.0.3

@@ -15,10 +15,20 @@ import geopandas as gpd
 import pandas as pd
 
 from configs.data_config import DEFAULT_SPATIALITE_TABLES
+from rcpp_core.graph_memory_repository import normalize_scene
 
 logger = logging.getLogger(__name__)
 
 _GEO_IO_ENGINE = "pyogrio"
+SUITABILITY_RULE_VERSION = "2026-12-07"
+_RULE_SOURCES = {
+    "PS-1": "研究设定：统一车位范围和街景可见条件",
+    "SE-1": "研究设定：功能区类别和周边环境评分",
+    "GR-1": "研究设定：接网距离评分；GB/T 51313—2018 第 5.2 节",
+    "TF-1": "《南京市停车场建设和管理办法》第三十至三十二条；研究设定：通勤强度评分",
+    "RL-1": "《南京市停车场建设和管理办法》第三十二条",
+}
+_GRID_LIMIT_M = 5000
 
 
 # Metadata for one suitability rule and its evaluator method name on the RuleEnvironmentAlignment engine.
@@ -42,19 +52,30 @@ class Rule:
 @dataclass
 class RuleEvaluationResult:
     """
-    Per-rule pass or fail flag, numeric score, text rationale, and evidence dict.
+    Per-rule decision, score, rationale, and evidence.
     """
     rule_id: str
-    satisfied: bool
+    satisfied: bool | None
     score: float
     reasoning: str
     evidence: Dict[str, Any] = field(default_factory=dict)
+    hard_constraint: bool = True
+
+    @property
+    def status(self) -> str:
+        if self.satisfied is None:
+            return "insufficient_evidence"
+        return "passed" if self.satisfied else "failed"
 
     # Serialize one rule outcome including evidence snippets.
     def to_dict(self) -> Dict[str, Any]:
         return {
             "rule_id": self.rule_id,
             "satisfied": self.satisfied,
+            "status": self.status,
+            "rule_version": SUITABILITY_RULE_VERSION,
+            "source": _RULE_SOURCES.get(self.rule_id),
+            "constraint": self.hard_constraint,
             "score": self.score,
             "reasoning": self.reasoning,
             "evidence": self.evidence,
@@ -76,12 +97,30 @@ class SuitabilityEvaluationResult:
     coordinates: List[float]
     street_view_images: List[str] = field(default_factory=list)
     timestamp: datetime = field(default_factory=datetime.now)
+    memory_versions: Dict[str, str] = field(default_factory=dict)
+    semantic_reasoning: Optional[str] = None
+
+    @property
+    def pending_rules(self) -> List[str]:
+        return [key for key, rule in self.rule_results.items()
+                if rule.hard_constraint and rule.satisfied is None]
+
+    @property
+    def status(self) -> str:
+        if self.violated_rules:
+            return "unsuitable"
+        return "suitable" if self.is_suitable else "pending_review"
 
     # Serialize full per-RPS suitability result for checkpoints.
     def to_dict(self) -> Dict[str, Any]:
         return {
             "rps_id": self.rps_id,
             "is_suitable": self.is_suitable,
+            "status": self.status,
+            "rule_version": SUITABILITY_RULE_VERSION,
+            "pending_rules": self.pending_rules,
+            "memory_versions": self.memory_versions,
+            "semantic_reasoning": self.semantic_reasoning,
             "overall_score": self.overall_score,
             "rule_results": {k: v.to_dict() for k, v in self.rule_results.items()},
             "violated_rules": self.violated_rules,
@@ -138,181 +177,111 @@ class RuleEnvironmentAlignmentEngine:
         }
 
     def extract_features(self, memory: Dict[str, Any]) -> Dict[str, Any]:
-        """
-        Stage 1: Extract features from scene-semantic memory.
-        """
-        scene_mem = memory.get("scene_memory", {})
-        semantic_mem = memory.get("semantic_memory", {})
-
+        semantic = memory.get("semantic_memory") or {}
+        facts = semantic.get("rule_facts") or {}
         return {
-            "scene": {
-                "clearance_assessment": scene_mem.get("clearance_visual_assessment", False),
-                "scene_reasoning": scene_mem.get("scene_reasoning", ""),
-            },
-            "semantic": {
-                "functional_zone": semantic_mem.get("functional_zone_type", ""),
-                "commuting_flow": semantic_mem.get("commuting_flow", ""),
-                "sensitive_constraints": semantic_mem.get("sensitive_constraints", ""),
-                "grid_accessibility": semantic_mem.get("grid_accessibility", ""),
-            },
+            "scene": normalize_scene(memory.get("scene_memory") or {}),
+            "semantic": semantic,
+            "labels": facts.get("labels") or {},
+            "evidence": facts.get("evidence") or {},
+            "images": list(memory.get("street_view_images") or []),
         }
 
-    # PS-1: align to scene memory clearance_visual_assessment and scene_memory scene_reasoning for curbside clearance and obstruction cues.
     def evaluate_physical_space(self, features: Dict[str, Any]) -> RuleEvaluationResult:
         scene = features["scene"]
-        clearance = scene.get("clearance_assessment", False)
-        reasoning_src = scene.get("scene_reasoning", "")
+        clearance = scene.get("clearance_visual_assessment")
+        flags = {name: scene.get(name) for name in (
+            "has_ground_obstacle", "has_existing_RCP", "is_functional_zone"
+        )}
+        evidence = {**flags, "uniform_stall_footprint": True,
+                    "clearance_visual_assessment": clearance, "images": features["images"],
+                    "observation": scene.get("scene_reasoning")}
+        if clearance is False or flags["has_existing_RCP"] is True or flags["is_functional_zone"] is True:
+            return RuleEvaluationResult("PS-1", False, 0, "不满足场景部署条件。", evidence)
+        if clearance is not True:
+            return RuleEvaluationResult("PS-1", None, 0, "缺少车位净空的街景证据。", evidence)
+        return RuleEvaluationResult("PS-1", True, 1, "可见净空满足统一车位范围假设。", evidence)
 
-        if isinstance(clearance, str):
-            satisfied = clearance.lower() == "true"
-        elif isinstance(clearance, bool):
-            satisfied = clearance
-        else:
-            satisfied = False
-
-        score = 1.0 if satisfied else 0.0
-        evidence = {
-            "clearance_assessment": clearance,
-            "reasoning_extract": reasoning_src[:200] if reasoning_src else "No reasoning provided",
-        }
-        if satisfied:
-            reasoning = "Physical space assessment: True. Sufficient physical space, meets installation requirements."
-        else:
-            reasoning = "Physical space assessment: False. Obstacles present or insufficient space, does not meet installation requirements."
-
-        return RuleEvaluationResult("PS-1", satisfied, score, reasoning, evidence)
-
-    # SE-1: align to semantic memory functional_zone_type for surrounding built environment fit.
     def evaluate_surrounding_environment(self, features: Dict[str, Any]) -> RuleEvaluationResult:
-        functional_zone = features["semantic"].get("functional_zone", "")
+        zone = features["labels"].get("functional_zone")
+        legacy = str(features["semantic"].get("functional_zone_type") or "").lower()
+        if not zone:
+            if "commercial-oriented" in legacy:
+                zone = "commercial_oriented"
+            elif "residential" in legacy:
+                zone = "residential_oriented"
+            elif "mixed" in legacy:
+                zone = "mixed_functional"
+            elif "low density" in legacy:
+                zone = "low_density"
+        evidence = {"functional_zone": zone, "legacy_observation": legacy,
+                    "residential_count_1km": features["evidence"].get("residential_count_1km"),
+                    "commercial_count_1km": features["evidence"].get("commercial_count_1km")}
+        if not zone:
+            return RuleEvaluationResult("SE-1", None, 0, "缺少功能区分类证据。", evidence, hard_constraint=False)
+        score = {"residential_oriented": 1.0, "commercial_oriented": 1.0,
+                 "mixed_functional": 0.8, "low_density": 0.7}.get(zone, 0.7)
+        return RuleEvaluationResult("SE-1", True, score, "按功能区类别评价周边环境。", evidence, hard_constraint=False)
 
-        if "Commercial-Oriented" in functional_zone or "Residential-Dominant" in functional_zone:
-            score = 1.0
-            reasoning = "Surrounding environment is commercial or residential functional zone, suitable for charging pile deployment."
-        elif "Mixed" in functional_zone:
-            score = 0.8
-            reasoning = "Surrounding environment is mixed functional zone, generally suitable for charging pile deployment."
-        else:
-            score = 0.7
-            reasoning = "Surrounding environment function not clearly classified, but no obvious conflicts."
-
-        evidence = {"functional_zone": functional_zone}
-        return RuleEvaluationResult("SE-1", True, score, reasoning, evidence)
-
-    # GR-1: align to semantic memory grid_accessibility for distance tokens.
     def evaluate_power_grid(self, features: Dict[str, Any]) -> RuleEvaluationResult:
-        grid_acc = features["semantic"].get("grid_accessibility", "")
+        facts = features["evidence"]
+        distance = facts.get("grid_distance_m")
+        if "grid_distance_m" not in facts:
+            legacy = str(features["semantic"].get("grid_accessibility") or "")
+            match = re.search(r"\bDist[=:]?\s*(\d+(?:\.\d+)?)\s*m\b", legacy, re.IGNORECASE)
+            distance = float(match.group(1)) if match else None
+        valid = (isinstance(distance, (int, float)) and not isinstance(distance, bool)
+                 and math.isfinite(distance) and distance >= 0)
+        evidence = {"grid_distance_m": distance if valid else None, "unit": "m",
+                    "study_limit_m": _GRID_LIMIT_M}
+        if not valid:
+            return RuleEvaluationResult("GR-1", None, 0, "缺少可核查的接网距离。", evidence)
+        if distance > _GRID_LIMIT_M:
+            return RuleEvaluationResult("GR-1", False, 0, "接网距离超过本研究采用的 5,000 米上限。", evidence)
+        score = next((value for limit, value in ((500, 1.0), (1000, 0.9), (2000, 0.7))
+                      if distance <= limit), 0.5)
+        return RuleEvaluationResult("GR-1", True, score, "接网距离满足研究设定。", evidence)
 
-        distance_match = re.search(r"Dist[=:]?\s*(\d+\.?\d*)\s*m", grid_acc)
-        satisfied = True
-        distance: float = 0.0
-
-        if distance_match:
-            distance = float(distance_match.group(1))
-            if distance > 5000:
-                satisfied = False
-                score = 0.0
-                reasoning = f"Grid distance is {distance:.1f}m, exceeds 5000m threshold, does not meet deployment requirements."
-            elif distance <= 500:
-                score = 1.0
-                reasoning = f"Grid distance is {distance:.1f}m, excellent grid connection conditions."
-            elif distance <= 1000:
-                score = 0.9
-                reasoning = f"Grid distance is {distance:.1f}m, good grid connection conditions."
-            elif distance <= 2000:
-                score = 0.7
-                reasoning = f"Grid distance is {distance:.1f}m, grid connection feasible but requires additional costs."
-            else:
-                score = 0.5
-                reasoning = f"Grid distance is {distance:.1f}m, grid connection feasible within acceptable range."
-        else:
-            if "Very Poor" in grid_acc or "Extremely Difficult" in grid_acc or "Severe" in grid_acc:
-                if "5km" in grid_acc or "5000" in grid_acc or "exceed" in grid_acc.lower():
-                    satisfied = False
-                    score = 0.0
-                    reasoning = "Grid connection conditions exceed 5000m threshold, does not meet deployment requirements."
-                else:
-                    score = 0.3
-                    reasoning = "Grid connection conditions challenging but within acceptable range."
-            elif "Poor" in grid_acc or "Difficult" in grid_acc:
-                score = 0.5
-                reasoning = "Grid connection conditions acceptable with some engineering challenges."
-            else:
-                score = 0.8
-                reasoning = "Grid connection conditions acceptable."
-
-        evidence = {
-            "grid_accessibility": grid_acc,
-            "extracted_distance": distance if distance_match else None,
-        }
-        return RuleEvaluationResult("GR-1", satisfied, score, reasoning, evidence)
-
-    # TF-1: align to semantic memory commuting_flow for flow intensity.
     def evaluate_traffic(self, features: Dict[str, Any]) -> RuleEvaluationResult:
-        commuting_flow = features["semantic"].get("commuting_flow", "")
-        scene_reasoning = features["scene"].get("scene_reasoning", "")
+        flow = features["labels"].get("commuting_flow")
+        legacy = str(features["semantic"].get("commuting_flow") or "").lower()
+        if not flow:
+            flow = next((level for level in ("high", "medium", "low") if level in legacy), None)
+        observation = features["scene"].get("traffic_observation")
+        evidence = {"commuting_flow": flow, "total_flow": features["evidence"].get("total_flow"),
+                    "observation": observation, "images": features["images"],
+                    "scene_reasoning": features["scene"].get("scene_reasoning")}
+        if isinstance(observation, dict):
+            grounded = observation.get("image") in features["images"] and bool(observation.get("observation"))
+            if not grounded or observation.get("status") not in {"clear", "conflict"}:
+                return RuleEvaluationResult("TF-1", None, 0, "通行观察需要可复核的街景依据。", evidence)
+            if observation["status"] == "conflict":
+                return RuleEvaluationResult("TF-1", False, 0, "车位与通行空间存在可见冲突。", evidence)
+        evidence["traffic_conflict_checked"] = isinstance(observation, dict)
+        score = {"high": 0.85, "medium": 1.0, "low": 0.9}.get(flow, 0.8)
+        reason = "记录街景通行证据及通勤强度。" if flow in {"high", "medium", "low"} else "按街景观察核查通行，通勤强度未知。"
+        return RuleEvaluationResult("TF-1", True, score, reason, evidence,
+                                    hard_constraint=evidence["traffic_conflict_checked"])
 
-        satisfied = True
-        if "High Traffic" in commuting_flow or "Heavy" in commuting_flow:
-            score = 0.85
-            reasoning = "High commuting flow, must ensure no impact on normal traffic."
-        elif "Medium Traffic" in commuting_flow or "Moderate" in commuting_flow:
-            score = 1.0
-            reasoning = "Moderate commuting flow, meets deployment requirements."
-        elif "Low Traffic" in commuting_flow:
-            score = 0.9
-            reasoning = "Low commuting flow, meets deployment requirements but usage may be limited."
-        else:
-            score = 0.8
-            reasoning = "Traffic conditions acceptable."
-
-        if "evacuation" in scene_reasoning.lower() or "emergency" in scene_reasoning.lower():
-            satisfied = False
-            score = 0.0
-            reasoning = "Located in evacuation or emergency route, does not meet deployment requirements."
-
-        evidence = {
-            "commuting_flow": commuting_flow,
-            "scene_check": scene_reasoning[:200] if scene_reasoning else "",
-        }
-        return RuleEvaluationResult("TF-1", satisfied, score, reasoning, evidence)
-
-    # RL-1: align to semantic memory sensitive_constraints for risk tiers and proximity cues near schools, hospitals, or similar sensitive uses.
     def evaluate_regulation(self, features: Dict[str, Any]) -> RuleEvaluationResult:
-        constraints = features["semantic"].get("sensitive_constraints", "")
-
-        satisfied = True
-        if "High Risk" in constraints:
-            satisfied = False
-            score = 0.0
-            reasoning = "High-risk sensitive facilities present, deployment strictly prohibited."
-        elif "Medium Risk" in constraints or "Risk Warning" in constraints:
-            if "No Risk" in constraints or "Safe" in constraints:
-                score = 1.0
-                reasoning = "No regulatory restrictions, meets deployment requirements."
-            else:
-                satisfied = False
-                score = 0.3
-                reasoning = "Medium-risk sensitive facilities present, requires careful assessment."
-        elif "No Risk" in constraints or "Safe" in constraints:
-            score = 1.0
-            reasoning = "No sensitive facility restrictions, meets regulatory requirements."
-        else:
-            score = 0.8
-            reasoning = "No obvious regulatory conflicts found."
-
-        if satisfied:
-            sensitive_keywords = ["school", "hospital", "kindergarten"]
-            for keyword in sensitive_keywords:
-                if keyword in constraints.lower():
-                    if "No" not in constraints or "far" in constraints.lower():
-                        satisfied = False
-                        score = 0.0
-                        reasoning = f"Near sensitive facility ({keyword}), does not meet regulatory requirements."
-                        break
-
-        evidence = {"sensitive_constraints": constraints}
-        return RuleEvaluationResult("RL-1", satisfied, score, reasoning, evidence)
+        facts = features["evidence"]
+        count = facts.get("sensitive_count_100m")
+        legacy = str(features["semantic"].get("sensitive_constraints") or "")
+        observation = features["semantic"].get("restricted_facility_observation")
+        evidence = {"sensitive_count_100m": count, "legacy_observation": legacy,
+                    "facility_observation": observation}
+        if isinstance(observation, dict):
+            if not observation.get("source") or observation.get("status") not in {"clear", "conflict"}:
+                return RuleEvaluationResult("RL-1", None, 0, "限制设施观察缺少可核查来源。", evidence)
+            if observation["status"] == "conflict":
+                if not observation.get("facility_type") or not observation.get("location_reference"):
+                    return RuleEvaluationResult("RL-1", None, 0, "缺少限制设施类别或门前路段证据。", evidence)
+                return RuleEvaluationResult("RL-1", False, 0, "设施与车位路段存在已核实的规则冲突。", evidence)
+            return RuleEvaluationResult("RL-1", True, 1, "设施位置证据支持通过。", evidence)
+        if count == 0 or ("sensitive_count_100m" not in facts
+                          and re.match(r"^(?:no risk|none)\b", legacy, re.IGNORECASE)):
+            return RuleEvaluationResult("RL-1", True, 1, "现有资料未检出需进一步核对的设施。", evidence)
+        return RuleEvaluationResult("RL-1", None, 0, "需要核对限制设施类别与对应路段。", evidence)
 
     def align_rules_with_features(self, features: Dict[str, Any]) -> Dict[str, RuleEvaluationResult]:
         """
@@ -331,11 +300,11 @@ class RuleEnvironmentAlignmentEngine:
         features = self.extract_features(memory)
         rule_results = self.align_rules_with_features(features)
 
-        all_satisfied = all(res.satisfied for res in rule_results.values())
+        all_satisfied = all(res.satisfied is True for res in rule_results.values() if res.hard_constraint)
         overall_score = (
             sum(res.score for res in rule_results.values()) / len(rule_results) if rule_results else 0.0
         )
-        violated_rules = [r_id for r_id, res in rule_results.items() if not res.satisfied]
+        violated_rules = [rid for rid, res in rule_results.items() if res.hard_constraint and res.satisfied is False]
 
         return SuitabilityEvaluationResult(
             rps_id=rps_id,
@@ -344,6 +313,7 @@ class RuleEnvironmentAlignmentEngine:
             rule_results=rule_results,
             violated_rules=violated_rules,
             coordinates=coordinates,
+            semantic_reasoning=features["semantic"].get("semantic_reasoning"),
         )
 
 
@@ -368,13 +338,14 @@ class SuitabilityAssessmentAgent:
             coords = memory_obj.get("coordinates", [0.0, 0.0])
             memory_data = memory_obj.get("memory_node", {}) if "memory_node" in memory_obj else memory_obj
 
-            result = self.engine.evaluate(rps_id, coords, memory_data)
             imgs = memory_obj.get("street_view_images")
             if isinstance(imgs, list):
                 sv = [str(x) for x in imgs]
             else:
                 sv = []
-            result = replace(result, street_view_images=sv)
+            result = self.engine.evaluate(rps_id, coords, {**memory_data, "street_view_images": sv})
+            result = replace(result, street_view_images=sv,
+                             memory_versions=dict(memory_obj.get("memory_versions") or {}))
             evaluations.append(result)
 
             if result.is_suitable:
@@ -424,7 +395,7 @@ def load_rps_gdf_from_spatialite(spatialite_context: Dict[str, Any]) -> gpd.GeoD
         )
     tables = spatialite_context.get("tables") or {}
     layer = str(tables.get("rps") or DEFAULT_SPATIALITE_TABLES["rps"])
-    gdf = gpd.read_file(db_path, layer=layer, engine=_GEO_IO_ENGINE)
+    gdf = gpd.read_file(db_path, layer=layer, encoding="utf-8", engine=_GEO_IO_ENGINE)
     return gdf
 
 
@@ -433,6 +404,14 @@ def load_rps_gdf_for_export(spatialite_context: Dict[str, Any]) -> Optional[gpd.
     RPS geometries for suitability / phased SHP export: use ``rps_shp_path`` when present on disk,
     otherwise the ``rps`` layer in ``spatialite_context``'s SpatiaLite DB.
     """
+    from rcpp_core.postgis_spatial import configured, read_layer
+
+    if configured():
+        layer = (spatialite_context.get("tables") or {}).get("rps", "rps")
+        data = read_layer(spatialite_context["area"], layer)
+        if "rcpp_rps_id" in data:
+            data["ID"] = data["rcpp_rps_id"]
+        return data
     shp = resolve_rps_shp_path(spatialite_context)
     if shp is not None and shp.exists():
         try:
@@ -554,10 +533,13 @@ def export_suitability_shapefiles(
         base["Matched"] = True
         base["RPS_ID"] = ev.rps_id
         base["Suitable"] = ev.is_suitable
+        base["Status"] = ev.status
+        base["NeedsRev"] = len(ev.pending_rules)
         base["Score"] = round(ev.overall_score, 6)
         for rid, rr in ev.rule_results.items():
             pfx = _rule_field_prefix(str(rid))
             base[f"{pfx}_ok"] = rr.satisfied
+            base[f"{pfx}_stat"] = rr.status
             base[f"{pfx}_score"] = round(rr.score, 6)
         base["Violations"] = len(ev.violated_rules)
         (suitable_rows if ev.is_suitable else unsuitable_rows).append(base)

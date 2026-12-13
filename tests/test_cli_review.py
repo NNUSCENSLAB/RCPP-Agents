@@ -1,5 +1,4 @@
 from contextlib import redirect_stdout
-import importlib.util
 import io
 import json
 import os
@@ -11,10 +10,9 @@ from unittest.mock import patch
 from rcpp_cli.app import main
 
 
-@unittest.skipUnless(importlib.util.find_spec("langgraph"), "requires LangGraph runtime dependencies")
 class CliReviewTests(unittest.TestCase):
     def test_review_cli_resumes_and_updates_manifest(self):
-        from rcpp_core.runtime import RCPPAgent
+        from rcpp_core.runtime import RCPPAgents
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             directory = root / "run1"
@@ -31,7 +29,7 @@ class CliReviewTests(unittest.TestCase):
             path = root / "review.json"
             path.write_text(json.dumps(response), encoding="utf-8")
             with patch("rcpp_cli.app.RUN_ROOT", root), patch.dict(os.environ, {"RCPP_RUN_ROOT": str(root)}), \
-                    patch("rcpp_core.runtime.RCPPAgent") as runtime, redirect_stdout(io.StringIO()):
+                    patch("rcpp_core.runtime.RCPPAgents") as runtime, redirect_stdout(io.StringIO()):
                 runtime.return_value.__enter__.return_value.run.return_value = {
                     "status": "review_completed", "retrieval_events": [], "retrieval_summary": {},
                 }

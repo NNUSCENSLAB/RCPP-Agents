@@ -47,7 +47,7 @@ def parse_semantic_memory(messages: List[Dict[str, Any]]) -> Dict[str, Any]:
         "sensitive_constraints": semantic_data.get("sensitive_constraints", ""),
         "grid_accessibility": semantic_data.get("grid_accessibility", ""),
     }
-    for optional in ("rule_facts", "evidence_fields", "_meta"):
+    for optional in ("rule_facts", "evidence_fields", "semantic_reasoning", "restricted_facility_observation", "_meta"):
         if optional in semantic_data:
             memory_fields[optional] = semantic_data[optional]
     
@@ -87,6 +87,7 @@ def extract_scene_memory_node(scene_memory: Dict[str, Any]) -> Dict[str, Any]:
         "visual_distractors_noted",
         "clearance_visual_assessment",
         "scene_reasoning",
+        "traffic_observation",
         "confidence_score",
         "_meta",
     )

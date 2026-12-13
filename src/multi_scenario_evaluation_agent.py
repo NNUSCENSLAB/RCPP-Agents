@@ -117,6 +117,7 @@ class MultiScenarioEvaluationAgent:
             "reasoning": str(result.get("reasoning", "")).strip(),
             "pairwise_matrix": result.get("pairwise_matrix"),
             "consistency_ratio": result.get("consistency_ratio"),
+            "source": result.get("source", "llm"),
         }
         self._llm_ahp_scenario_cache[cache_key] = dict(snapshot)
         return snapshot
@@ -128,12 +129,13 @@ class MultiScenarioEvaluationAgent:
         weight_revision: int = 0,
         revision_note: str = "",
         scene_semantic_memory: Optional[Dict[str, Any]] = None,
+        memory_digest: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         MCDA dimension weights via LLM-AHP subgraph.
         """
         print("Multi-Scenario Evaluation Agent running...", flush=True)
-        memory_digest = _digest_scene_semantic_memory(scene_semantic_memory)
+        memory_digest = memory_digest or _digest_scene_semantic_memory(scene_semantic_memory)
         logger.info(
             "Multi-Scenario Evaluation Agent computing scenario weights (scenario=%s, revision=%s, store=%s).",
             scenario,

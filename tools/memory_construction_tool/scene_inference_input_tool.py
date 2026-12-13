@@ -63,19 +63,21 @@ def generate_scene_inference_from_spatialite(
     tables: Optional[Dict[str, str]] = None,
 ) -> int:
 
-    _ = area
+    from rcpp_core.postgis_spatial import configured, image_rows
+
     tables = tables or {}
     bsv_layer = tables.get("bsv_image", "bsv_image")
 
-    db_path = Path(db_path).resolve()
-    if not db_path.exists():
-        raise FileNotFoundError(db_path)
-
-    conn = sqlite3.connect(str(db_path))
-    cur = conn.cursor()
-    cur.execute(f'SELECT image_name, image_path FROM "{bsv_layer}"')
-    rows = cur.fetchall()
-    conn.close()
+    use_postgis = configured()
+    if use_postgis:
+        rows = image_rows(area, bsv_layer)
+    else:
+        from contextlib import closing
+        db_path = Path(db_path).resolve()
+        if not db_path.is_file():
+            raise FileNotFoundError(db_path)
+        with closing(sqlite3.connect(str(db_path))) as conn:
+            rows = conn.execute(f'SELECT image_name, image_path FROM "{bsv_layer}"').fetchall()
     if not rows:
         raise ValueError(f"Table {bsv_layer} has no data")
 
@@ -107,7 +109,7 @@ def generate_scene_inference_from_spatialite(
         json.dump(samples, f, ensure_ascii=False, indent=2)
 
     print(
-        f"Generated scene inference input from SpatiaLite: {output_json_path}, "
+        f"Generated scene inference input from {'PostGIS' if use_postgis else 'SpatiaLite'}: {output_json_path}, "
         f"{len(samples)} sample(s).",
         flush=True,
     )

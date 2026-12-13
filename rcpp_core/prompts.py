@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Proprietary prompt constants and scenario-narrative helpers for RCPP-Agent."""
+"""Proprietary prompt constants and scenario-narrative helpers for RCPP-Agents."""
 from __future__ import annotations
 
 from typing import Dict, List
@@ -17,7 +17,7 @@ Example: {{"area": "gulou", "time_horizon": [2025, 2030], "scenario": "equity_or
 """
 
 NATURAL_LANGUAGE_USER_PROMPT_EN = """
-Hello, and welcome to RCPP-Agent, a multi-agent architecture for fine-grained roadside charging pile (RCP) planning.
+Hello, and welcome to RCPP-Agents, a multi-agent architecture for fine-grained roadside charging pile (RCP) planning.
 
 Enter one sentence that specifies:
   - Study area (e.g. Gulou District, Nanjing City, Jiangsu Province, China)

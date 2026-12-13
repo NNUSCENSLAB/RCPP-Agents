@@ -1,10 +1,13 @@
-# RCPP-Agent OpenSpec
+# RCPP-Agents OpenSpec
 
 OpenSpec records behavior changes before implementation. Each change contains its
 motivation, design constraints, testable requirements, and implementation checklist.
 The specifications use RFC 2119 terms: **MUST**, **SHOULD**, and **MAY**.
 
 Active changes:
+
+- `native-agent-runtime`
+- `planning-policy-self-optimization`
 
 - `cli-only-runtime`
 - `memory-lifecycle-and-retrieval`

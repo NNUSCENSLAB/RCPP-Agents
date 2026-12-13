@@ -6,12 +6,15 @@ from rcpp_core.model_registry import get_deployment
 
 
 class ModelRegistryTests(unittest.TestCase):
-    def test_current_models_remain_default(self):
+    def test_semantic_reasoning_uses_the_unadapted_qwen3_checkpoint(self):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("RCPP_SCENE_MODEL_KEY", None)
             os.environ.pop("RCPP_SEMANTIC_MODEL_KEY", None)
             self.assertEqual("scene_qwen25_current", get_deployment("scene").key)
-            self.assertEqual("semantic_qwen25_current", get_deployment("semantic").key)
+            semantic = get_deployment("semantic")
+            self.assertEqual("semantic_qwen3_8b_reasoning", semantic.key)
+            self.assertEqual(semantic.base_model, get_deployment("semantic", "semantic_qwen3_8b_qlora").base_model)
+            self.assertEqual("", semantic.adapter_path)
 
     def test_qwen3_can_be_selected_by_environment(self):
         with patch.dict(os.environ, {"RCPP_SCENE_MODEL_KEY": "scene_qwen3_vl_8b_qlora"}):

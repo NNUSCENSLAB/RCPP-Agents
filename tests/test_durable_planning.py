@@ -1,4 +1,3 @@
-import importlib.util
 from contextlib import closing
 import json
 import os
@@ -11,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from rcpp_core.execution_journal import ExecutionJournal
+from rcpp_core.run_store import RunStore, StageCoordinator
 from runtime_support import FakeRepository, scene, semantic
 
 
@@ -28,14 +28,13 @@ class JournalTests(unittest.TestCase):
             self.assertEqual(2, len(calls))
 
 
-@unittest.skipUnless(importlib.util.find_spec("langgraph"), "requires LangGraph runtime dependencies")
 class DurablePlanningTests(unittest.TestCase):
     def setUp(self):
-        from rcpp_core.runtime import RCPPAgent, RCPPAgentState
-        from rcpp_core.planning_workflow import compile_planning_graph, make_human_review_node
-        self.RCPPAgent = RCPPAgent
-        self.State = RCPPAgentState
-        self.compile = compile_planning_graph
+        from rcpp_core.runtime import RCPPAgents, RCPPAgentsState
+        from rcpp_core.planning_workflow import create_planning_coordinator, make_human_review_node
+        self.RCPPAgents = RCPPAgents
+        self.State = RCPPAgentsState
+        self.compile = create_planning_coordinator
         self.human_node = make_human_review_node
 
     def test_hard_process_crash_reuses_inference_receipt_before_graph_write(self):
@@ -53,7 +52,6 @@ class DurablePlanningTests(unittest.TestCase):
             self.assertTrue(all(n == 1 for _, _, n in calls), calls)
 
     def test_actual_sqlite_interrupt_reopen_review_and_resume(self):
-        from langgraph.checkpoint.sqlite import SqliteSaver
         from src.environment_perception_agent import EnvironmentPerceptionAgent
         from rcpp_core.planning_workflow import validate_review
         with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {
@@ -82,13 +80,13 @@ class DurablePlanningTests(unittest.TestCase):
                 "Review": stage("Review", {"should_readjust_weights": False, "workflow_status": "review_completed"}),
             })
             path = Path(temporary) / "checkpoints.sqlite"
-            def runtime(conn):
-                instance = self.RCPPAgent.__new__(self.RCPPAgent)
+            def runtime(store):
+                instance = self.RCPPAgents.__new__(self.RCPPAgents)
                 instance.max_iterations = 3
-                instance.workflow = self.compile(self.State, nodes, checkpointer=SqliteSaver(conn))
+                instance.workflow = self.compile(nodes, store=store)
                 return instance
-            with closing(sqlite3.connect(path, check_same_thread=False)) as conn:
-                result = runtime(conn).run({"run_id": "review-run"}, thread_id="review-run")
+            with RunStore(path) as store:
+                result = runtime(store).run({"run_id": "review-run"}, thread_id="review-run")
             self.assertEqual("awaiting_review", result["status"])
             self.assertNotIn("SuitabilityAssessment", seen)
             pending = result["pending_reviews"][0]
@@ -96,8 +94,8 @@ class DurablePlanningTests(unittest.TestCase):
                         "decisions": [{"rps_id": "B", "action": "exclude", "note": "image unavailable"}]}
             with self.assertRaises(ValueError):
                 validate_review({**response, "review_token": "stale"}, pending["pending"], pending["review_token"])
-            with closing(sqlite3.connect(path, check_same_thread=False)) as conn:
-                result = runtime(conn).run(thread_id="review-run", review_response=response)
+            with RunStore(path) as store:
+                result = runtime(store).run(thread_id="review-run", review_response=response)
             self.assertEqual("review_completed", result["status"])
             self.assertEqual(1, seen.count("TaskOrchestration"))
             self.assertEqual(1, seen.count("SuitabilityAssessment"))
@@ -106,7 +104,6 @@ class DurablePlanningTests(unittest.TestCase):
             self.assertTrue(all("B" not in json.loads(ids) for (ids,) in queries))
 
     def test_review_loop_revises_weights_without_repeating_upstream(self):
-        from langgraph.checkpoint.memory import InMemorySaver
         seen = []
         def node(name):
             def call(state):
@@ -118,8 +115,9 @@ class DurablePlanningTests(unittest.TestCase):
             return call
         names = ("TaskOrchestration", "EnvironmentPerception", "HumanReview", "SuitabilityAssessment",
                  "MultiScenarioEvaluation", "PhasedDecisionMaking", "MemoryUpdate", "Review")
-        graph = self.compile(self.State, {name: node(name) for name in names}, checkpointer=InMemorySaver())
-        result = graph.invoke({"iteration_count": 0}, {"configurable": {"thread_id": "loop"}})
+        with RunStore() as store:
+            workflow = self.compile({name: node(name) for name in names}, store=store)
+            result = workflow.run("loop", {"iteration_count": 0})["state"]
         self.assertEqual(3, result["iteration_count"])
         self.assertEqual(1, seen.count("TaskOrchestration"))
         self.assertEqual(1, seen.count("EnvironmentPerception"))
@@ -137,28 +135,23 @@ class DurablePlanningTests(unittest.TestCase):
         self.assertEqual(1, len(validate_review(response, pending, "token")))
 
     def test_corrected_scene_is_versioned_then_semantic_is_retrieved(self):
-        from langgraph.checkpoint.memory import InMemorySaver
-        from langgraph.graph import StateGraph, END
-        from langgraph.types import Command
         from src.environment_perception_agent import EnvironmentPerceptionAgent
         with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {
             "RCPP_RUN_ROOT": str(Path(temporary) / "runs"), "RCPP_ROUTING_PROFILES": "",
         }):
             repo = FakeRepository(Path(temporary) / "domain.sqlite")
-            graph = StateGraph(self.State)
-            graph.add_node("HumanReview", self.human_node(repo))
-            graph.set_entry_point("HumanReview")
-            graph.add_edge("HumanReview", END)
-            workflow = graph.compile(checkpointer=InMemorySaver())
-            config = {"configurable": {"thread_id": "correction"}}
+            store = RunStore()
+            self.addCleanup(store.close)
+            workflow = StageCoordinator({"HumanReview": self.human_node(repo)}, {"HumanReview": None},
+                                        "HumanReview", store)
             state = {"global_instruction": {"run_id": "correction"}, "spatialite_context": {"area": "test"},
                      "pending_scene_reviews": [{"rps_id": "A", "reasons": ["invalid scene"]}]}
-            result = workflow.invoke(state, config)
-            pending = result["__interrupt__"][0].value
+            result = workflow.run("correction", state)
+            pending = result["pending_review"]
             response = {"review_token": pending["review_token"], "reviewer": "test", "decisions": [
                 {"rps_id": "A", "action": "correct_scene", "note": "photo checked", "scene_memory": scene(),
                  "source_images": ["A.jpg"]}]}
-            result = workflow.invoke(Command(resume=response), config)
+            result = workflow.run("correction", review_response=response)["state"]
             current = repo.get_current_scene("test", ["A"])["A"]
             self.assertTrue(current["_meta"]["memory_id"].startswith("manual-"))
             agent = EnvironmentPerceptionAgent(scene_refresher=repo.worker("scene"),

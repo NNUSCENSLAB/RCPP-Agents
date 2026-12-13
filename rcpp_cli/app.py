@@ -1,4 +1,4 @@
-"""The only supported executable entrypoint for RCPP-Agent."""
+"""The only supported executable entrypoint for RCPP-Agents."""
 from __future__ import annotations
 
 import argparse
@@ -50,6 +50,8 @@ def command_doctor(_: argparse.Namespace) -> int:
         for key, item in MODEL_REGISTRY.items()
     }
     checks = {
+        "project": "RCPP-Agents",
+        "runtime": {"engine": "rcpp-native", "state_store": "SQLite", "tool_calling": True},
         "python": sys.version.split()[0],
         "workspace": {"path": str(DEFAULT_WORKSPACE), "exists": Path(DEFAULT_WORKSPACE).exists()},
         "models": models,
@@ -95,6 +97,86 @@ def command_plan_run(args: argparse.Namespace) -> int:
     os.environ["RCPP_SHADOW_ENABLED"] = "true" if args.shadow else "false"
     instruction = _structured_instruction(args)
     instruction["run_id"] = run_id
+    if getattr(args, "substation_distances", None):
+        path = Path(args.substation_distances).expanduser().resolve()
+        if not path.is_file():
+            raise ValueError(f"变电站路网距离表不存在：{path}")
+        instruction["substation_distances_path"] = str(path)
+    from rcpp_core.planning_search import PlanningPolicy
+    from rcpp_core.planning_policy_release import POLICY_ENV, read_release
+    matrix = None
+    if getattr(args, "comparison_matrix", None):
+        from evaluation.p0_inputs import read_json
+        matrix = read_json(args.comparison_matrix)
+    frozen_ahp = matrix is not None and matrix.get("engine", {}).get("planning_policy_source") == "ahp"
+    if frozen_ahp and args.planning_policy:
+        raise ValueError("本批对照使用共同 AHP 初值")
+    release_path = os.getenv(POLICY_ENV) if args.planning_method == "optimize" and not frozen_ahp else None
+    if args.planning_policy:
+        policy = PlanningPolicy.from_dict(json.loads(Path(args.planning_policy).read_text(encoding="utf-8")))
+        source = "selected_policy"
+    else:
+        release = read_release(release_path) if release_path else None
+        if release:
+            policy = PlanningPolicy.from_dict(release["policy"])
+            source = "selected_policy"
+            instruction["planning_policy_provenance"] = {key: value for key, value in release.items() if key != "policy"}
+        else:
+            policy, source = PlanningPolicy(), "ahp"
+    if frozen_ahp and (experience_release := matrix["engine"].get("planning_experience_release")):
+        from dataclasses import replace
+        from rcpp_core.planning_experience import ScenarioRules
+
+        published = PlanningPolicy.from_dict(experience_release["policy"])
+        rules = {scenario: ScenarioRules(experiences=ScenarioRules.model_validate(row).experiences
+                                        ).model_dump(mode="json")
+                 for scenario, row in (published.scenarios or {}).items()}
+        policy = replace(policy, version=published.version, scenarios=rules)
+        instruction["planning_experience_version"] = published.version
+    instruction.update(planning_method=args.planning_method, planning_policy=policy.to_dict(),
+                       planning_policy_source=source,
+                       planning_seed=args.planning_seed, planning_evaluations=args.planning_evaluations)
+    if args.perception_batch_size < 1:
+        raise ValueError("感知批量大小须为正整数")
+    if args.perception_batch_size != 1:
+        instruction["perception_batch_size"] = args.perception_batch_size
+    if args.phase_quotas is not None:
+        if args.planning_method != "optimize" or min(args.phase_quotas) < 0:
+            raise ValueError("固定阶段配额须为三个非负整数，并采用优化规划入口")
+        instruction["phase_quotas"] = args.phase_quotas
+    instruction.update(planning_execute=args.planning_execute, planning_model=args.planning_model,
+                       planning_provider=args.planning_provider)
+    for field in ("planning_max_model_calls", "planning_max_input_tokens"):
+        value = getattr(args, field, None)
+        if value is not None:
+            if value < 1:
+                raise ValueError("规划调用和输入 Token 预算须为正数")
+            instruction[field] = value
+    architecture = getattr(args, "architecture", "rcpp-agents")
+    if architecture != "rcpp-agents":
+        instruction["architecture"] = architecture
+    if getattr(args, "all_scenarios", False):
+        from rcpp_core.planning_metrics import SCENARIO_WEIGHTS
+        instruction.update(scenarios=list(SCENARIO_WEIGHTS), scenario=next(iter(SCENARIO_WEIGHTS)))
+    if matrix is not None:
+        matches = [task for task in matrix["tasks"] if task["pair_id"] == args.comparison_task]
+        if matrix.get("design") != "p0-difficulty" or len(matches) != 1 or args.planning_method != "optimize":
+            raise ValueError("须指定两档实验清单中唯一的任务，并使用优化规划入口")
+        if args.phase_quotas is not None or not args.planning_execute:
+            raise ValueError("实验使用任务清单的配额，并须启用模型规划")
+        inputs = matrix["quality_inputs"]
+        if inputs["audit"]["area_proxy_zones"]:
+            raise ValueError("正式主对照须冻结有来源的跨界端点份额，面积分摊用于敏感性分析")
+        if inputs["audit"]["missing_substation_distance_ids"]:
+            raise ValueError("正式主对照须为共同输入补齐变电站路网距离")
+        role_feedback = not args.disable_role_feedback
+        if not role_feedback and architecture != "rcpp-agents":
+            raise ValueError("角色反馈对照适用于 RCPP-Agents")
+        task = matches[0]
+        instruction.update(matrix["budgets"], scenarios=list(task["scenarios"]), scenario=next(iter(task["scenarios"])),
+                           comparison_pair_id=task["pair_id"], quality_inputs=inputs, role_feedback=role_feedback,
+                           planning_tasks=task["scenarios"], comparison_raw_candidates=matrix["raw_candidates"],
+                           phase_quotas=inputs["phase_quotas"])
     instruction.update(latency_budget_ms=args.latency_budget_ms,
                        cost_budget_usd=args.cost_budget_usd, request_risk=args.risk)
     # Validate budgets even when all memory is fresh and no router call is needed.
@@ -120,27 +202,47 @@ def command_plan_run(args: argparse.Namespace) -> int:
     }
     _write_json(_run_dir(run_id) / "manifest.json", manifest)
     try:
-        from rcpp_core.runtime import RCPPAgent
+        from rcpp_core.runtime import RCPPAgents
 
-        with RCPPAgent(max_iterations=args.max_iterations) as runtime:
-            result = runtime.run(instruction, thread_id=run_id)
+        runtime_options = {"memory_namespace": run_id} if instruction.get("comparison_pair_id") else {}
+        with RCPPAgents(max_iterations=args.max_iterations, **runtime_options) as runtime:
+            result = _run_planning_runtime(runtime, instruction, run_id)
         _save_plan_result(run_id, manifest, result)
         _json_dump(result)
         return 0
     except Exception as exc:
-        manifest.update(status="failed", error=f"{type(exc).__name__}: {exc}")
+        manifest.update(status="failed", error=f"{type(exc).__name__}: {exc}",
+                        updated_at=datetime.now(timezone.utc).isoformat())
         _write_json(_run_dir(run_id) / "manifest.json", manifest)
         print(f"RCPP run failed; run_id={run_id}: {exc}", file=sys.stderr)
         return 1
 
 
+def _run_planning_runtime(runtime, instruction, run_id, *, resume=False, review_response=None):
+    from rcpp_core.task_usage import TaskUsage, measured_task
+
+    if not instruction.get("comparison_pair_id"):
+        if resume:
+            return runtime.run(thread_id=run_id, review_response=review_response)
+        return runtime.run(instruction, thread_id=run_id)
+    meter = TaskUsage.recover(_run_dir(run_id) / "task-usage.jsonl", instruction["max_model_calls"],
+                              instruction["max_tool_calls"])
+    with measured_task(meter):
+        result = runtime.run(None if resume else instruction, thread_id=run_id, review_response=review_response)
+    return {**result, "comparison_pair_id": instruction["comparison_pair_id"],
+            "role_feedback": instruction["role_feedback"], "task_usage": meter.summary()}
+
+
 def _save_plan_result(run_id: str, manifest: dict[str, Any], result: dict[str, Any]) -> None:
     waiting = result.get("status") == "awaiting_review"
-    manifest.update(status="awaiting_review" if waiting else "completed", result=result,
+    paused = result.get("status") == "paused"
+    manifest.update(status="awaiting_review" if waiting else "paused" if paused else "completed", result=result,
                     updated_at=datetime.now(timezone.utc).isoformat())
     manifest.pop("error", None)
-    if not waiting:
+    if not waiting and not paused:
         manifest["completed_at"] = datetime.now(timezone.utc).isoformat()
+    else:
+        manifest.pop("completed_at", None)
     _write_json(_run_dir(run_id) / "route.json", {
         "events": result.get("retrieval_events", []), "summary": result.get("retrieval_summary", {})})
     _write_json(_run_dir(run_id) / "result.json", result)
@@ -159,15 +261,18 @@ def _resume_plan(args: argparse.Namespace, review_response: dict[str, Any] | Non
     else:
         os.environ.pop("RCPP_ROUTING_PROFILES", None)
     try:
-        from rcpp_core.runtime import RCPPAgent
+        from rcpp_core.runtime import RCPPAgents
         maximum = args.max_iterations if args.max_iterations is not None else manifest.get("max_iterations")
-        with RCPPAgent(max_iterations=maximum) as runtime:
-            result = runtime.run(thread_id=args.run_id, review_response=review_response)
+        instruction = manifest.get("instruction", {})
+        runtime_options = {"memory_namespace": args.run_id} if instruction.get("comparison_pair_id") else {}
+        with RCPPAgents(max_iterations=maximum, **runtime_options) as runtime:
+            result = _run_planning_runtime(runtime, instruction, args.run_id, resume=True, review_response=review_response)
         _save_plan_result(args.run_id, manifest, result)
         _json_dump(result)
         return 0
     except Exception as exc:
-        manifest.update(status="failed", error=f"{type(exc).__name__}: {exc}")
+        manifest.update(status="failed", error=f"{type(exc).__name__}: {exc}",
+                        updated_at=datetime.now(timezone.utc).isoformat())
         _write_json(manifest_path, manifest)
         print(f"Resume failed for {args.run_id}: {exc}", file=sys.stderr)
         return 1
@@ -203,10 +308,16 @@ def command_plan_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def command_plan_watch(args: argparse.Namespace) -> int:
+    from rcpp_cli.progress import watch
+
+    return watch(RUN_ROOT, args.run_id, args.batch_dir, args.interval, args.format, args.once)
+
+
 def command_router_explain(args: argparse.Namespace) -> int:
     if args.run_id:
         if args.rps:
-            from rcpp_core.graph_memory_repository import GraphMemoryRepository
+            from rcpp_core.postgis_memory import memory_repository
             trace = _run_dir(args.run_id) / "route.json"
             route_events: list[dict[str, Any]] = []
             if trace.exists():
@@ -214,7 +325,7 @@ def command_router_explain(args: argparse.Namespace) -> int:
                 route_events = [x for x in payload.get("events", []) if x.get("rps_id") == args.rps]
             evidence_error = None
             try:
-                paths = GraphMemoryRepository().get_evidence_path(args.run_id, args.rps)
+                paths = memory_repository().get_evidence_path(args.run_id, args.rps)
             except Exception as exc:
                 paths = []
                 evidence_error = f"{type(exc).__name__}: {exc}"
@@ -272,8 +383,9 @@ def command_router_stats(_: argparse.Namespace) -> int:
 
 
 def command_memory_inspect(args: argparse.Namespace) -> int:
-    from rcpp_core.graph_memory_repository import GraphMemoryRepository, assess_scene
-    repo = GraphMemoryRepository()
+    from rcpp_core.graph_memory_repository import assess_scene
+    from rcpp_core.postgis_memory import memory_repository
+    repo = memory_repository()
     scene = repo.get_current_scene(args.area, [args.rps]).get(args.rps)
     semantic = repo.get_current_semantic(args.area, [args.rps]).get(args.rps)
     assessment = assess_scene(scene, declared_status=(scene or {}).get("_meta", {}).get("status")) if scene else None
@@ -283,24 +395,34 @@ def command_memory_inspect(args: argparse.Namespace) -> int:
 
 
 def command_memory_history(args: argparse.Namespace) -> int:
-    from rcpp_core.graph_memory_repository import GraphMemoryRepository
-    _json_dump(GraphMemoryRepository().get_memory_history(args.area, args.rps, args.kind))
+    from rcpp_core.postgis_memory import memory_repository
+    _json_dump(memory_repository().get_memory_history(args.area, args.rps, args.kind))
     return 0
 
 
 def command_memory_trace(args: argparse.Namespace) -> int:
-    from rcpp_core.graph_memory_repository import GraphMemoryRepository
-    paths = GraphMemoryRepository().get_evidence_path(args.run_id, args.rps)
+    from rcpp_core.postgis_memory import memory_repository
+    paths = memory_repository().get_evidence_path(args.run_id, args.rps)
     _json_dump({"run_id": args.run_id, "rps_id": args.rps, "evidence_paths": paths})
     return 0 if paths else 2
 
 
+def command_memory_read(args: argparse.Namespace) -> int:
+    from rcpp_core.postgis_memory import PostGISMemoryRepository
+
+    result = PostGISMemoryRepository().read_planning_evidence(
+        args.area.lower(), args.run_id, args.rps, args.branch, args.field,
+        trace=args.trace, decision_id=args.decision_id)
+    _json_dump(result)
+    return 2 if result.get("status") in {"missing", "ambiguous"} else 0
+
+
 def command_memory_migrate(args: argparse.Namespace) -> int:
-    from rcpp_core.graph_memory_repository import GraphMemoryRepository
+    from rcpp_core.postgis_memory import memory_repository
     from rcpp_core.memory_migration import apply_migration, prepare_migration
     plan = prepare_migration(args.area, args.scene_file, args.combined_file)
     if args.apply:
-        result = apply_migration(plan, GraphMemoryRepository())
+        result = apply_migration(plan, memory_repository())
     else:
         result = {k: v for k, v in plan.audit.items()
                   if k not in {"unmatched_raw_scene_images", "raw_anomaly_records", "repair_records"}}
@@ -320,6 +442,15 @@ def command_memory_build(args: argparse.Namespace) -> int:
 
 
 def command_data_import(args: argparse.Namespace) -> int:
+    from rcpp_core.postgis_spatial import configured, import_district, register_sites
+    if configured():
+        from configs.data_config import default_district_import_base
+        from rcpp_core.postgis_memory import PostGISMemoryRepository
+        repository = PostGISMemoryRepository()
+        repository.ensure_schema()
+        layers = import_district(args.area, default_district_import_base())
+        _json_dump({**layers, "registered_sites": register_sites(args.area, repository)})
+        return 0
     from tools.data_flow_tool.import_spatialite_tool import main as import_main
 
     old = sys.argv
@@ -369,11 +500,38 @@ def command_eval(args: argparse.Namespace) -> int:
     return 0
 
 
+def command_agents_trace(args: argparse.Namespace) -> int:
+    from contextlib import closing
+    import sqlite3
+    from rcpp_core.agent_runtime import summarize_sessions
+    path = Path(args.database) if args.database else _run_dir(args.run_id) / "planning_search.sqlite"
+    if not path.is_file():
+        raise ValueError("Agent会话数据库不存在，请指定运行标识或--database")
+    try:
+        with closing(sqlite3.connect(str(path))) as connection:
+            rows = connection.execute(
+                "SELECT run_id,payload FROM runtime_state WHERE namespace='agent' ORDER BY run_id").fetchall()
+    except sqlite3.OperationalError as exc:
+        raise ValueError("指定数据库不包含RCPP-Agents运行记录") from exc
+    sessions = [{"session_id": key, **json.loads(payload)} for key, payload in rows if key.startswith(args.run_id + "/")]
+    _json_dump({"run_id": args.run_id, "usage": summarize_sessions(sessions),
+                "sessions": [{k: row.get(k) for k in ("session_id", "agent", "parent", "status", "events", "output")}
+                             for row in sessions]})
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="rcpp", description="RCPP-Agent command line runtime")
+    parser = argparse.ArgumentParser(prog="rcpp", description="RCPP-Agents command line runtime")
     sub = parser.add_subparsers(dest="group", required=True)
     doctor = sub.add_parser("doctor", help="check runtime, model and provider readiness")
     doctor.set_defaults(func=command_doctor)
+
+    agents = sub.add_parser("agents", help="查看多Agent协作与工具执行轨迹")
+    agents_sub = agents.add_subparsers(dest="command", required=True)
+    agents_trace = agents_sub.add_parser("trace")
+    agents_trace.add_argument("run_id")
+    agents_trace.add_argument("--database", help="规划实验的SQLite状态路径")
+    agents_trace.set_defaults(func=command_agents_trace)
 
     data = sub.add_parser("data")
     data_sub = data.add_subparsers(dest="command", required=True)
@@ -399,6 +557,15 @@ def build_parser() -> argparse.ArgumentParser:
     trace.add_argument("--run-id", required=True)
     trace.add_argument("--rps", required=True)
     trace.set_defaults(func=command_memory_trace)
+    read = memory_sub.add_parser("read")
+    read.add_argument("--area", required=True)
+    read.add_argument("--run-id", required=True)
+    read.add_argument("--rps", required=True)
+    read.add_argument("--branch", choices=("scene", "semantic", "suitability"), required=True)
+    read.add_argument("--field", action="append", required=True)
+    read.add_argument("--decision-id")
+    read.add_argument("--trace", action="store_true")
+    read.set_defaults(func=command_memory_read)
     migrate = memory_sub.add_parser("migrate")
     migrate.add_argument("--area", required=True)
     migrate.add_argument("--scene-file", required=True)
@@ -421,7 +588,26 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--weight-source", choices=("cached", "expert", "llm"), default="cached")
     run.add_argument("--shadow", action="store_true")
     run.add_argument("--run-id")
+    run.add_argument("--architecture", choices=("single-agent", "rcpp-agents"), default="rcpp-agents")
+    run.add_argument("--all-scenarios", action="store_true")
+    run.add_argument("--comparison-matrix", type=Path)
+    run.add_argument("--comparison-task")
+    run.add_argument("--disable-role-feedback", action="store_true")
     run.add_argument("--max-iterations", type=int)
+    run.add_argument("--planning-method", choices=("optimize", "ahp"), default="optimize")
+    run.add_argument("--planning-policy", help="已选规划策略JSON，启动时绑定版本")
+    run.add_argument("--substation-distances", type=Path, help="按车位 ID 记录的最近变电站路网距离 JSON（km）")
+    run.add_argument("--phase-quotas", nargs=3, type=int, metavar=("启动", "扩张", "完善"),
+                     help="实验任务预设的三个阶段新增车位数")
+    run.add_argument("--perception-batch-size", type=int, default=1,
+                     help="每个感知模型调用最多处理的车位数")
+    run.add_argument("--planning-seed", type=int, default=42)
+    run.add_argument("--planning-evaluations", type=int, choices=range(1, 51), default=50)
+    run.add_argument("--planning-execute", action="store_true", help="调用模型提出权重与布局修改")
+    run.add_argument("--planning-max-model-calls", type=int, help="每个情景的规划模型调用上限")
+    run.add_argument("--planning-max-input-tokens", type=int, help="每个情景的累计规划输入 Token 上限")
+    run.add_argument("--planning-model")
+    run.add_argument("--planning-provider")
     run.add_argument("--latency-budget-ms", type=float)
     run.add_argument("--cost-budget-usd", type=float)
     run.add_argument("--routing-profiles")
@@ -434,6 +620,13 @@ def build_parser() -> argparse.ArgumentParser:
     status = plan_sub.add_parser("status")
     status.add_argument("run_id")
     status.set_defaults(func=command_plan_status)
+    watch = plan_sub.add_parser("watch", help="只读监控运行中的规划任务或正式批次")
+    watch.add_argument("run_id", nargs="?")
+    watch.add_argument("--batch-dir", type=Path)
+    watch.add_argument("--interval", type=float, default=2, help="读取间隔，单位为秒")
+    watch.add_argument("--format", choices=("text", "sse"), default="text")
+    watch.add_argument("--once", action="store_true", help="读取一次进度后退出")
+    watch.set_defaults(func=command_plan_watch)
     reviews = plan_sub.add_parser("reviews", help="show pending Scene review and its token")
     reviews.add_argument("run_id")
     reviews.set_defaults(func=command_plan_reviews)
@@ -459,6 +652,46 @@ def build_parser() -> argparse.ArgumentParser:
     explain.set_defaults(func=command_router_explain)
     stats = router_sub.add_parser("stats")
     stats.set_defaults(func=command_router_stats)
+
+    experiment = sub.add_parser("experiment", help="冻结条件下的分阶段规划实验")
+    experiment_sub = experiment.add_subparsers(dest="experiment", required=True)
+    planning = experiment_sub.add_parser("planning")
+    planning_sub = planning.add_subparsers(dest="action", required=True)
+    prepare = planning_sub.add_parser("prepare", help="冻结候选与空间评价数据")
+    prepare.add_argument("--area", default="gulou")
+    prepare.add_argument("--district-dir", required=True)
+    prepare.add_argument("--memory-file", help="显式离线记忆快照；省略时读取Neo4j")
+    prepare.add_argument("--road-network")
+    prepare.add_argument("--substation-distances", type=Path, help="按车位 ID 记录的最近变电站路网距离 JSON（km）")
+    prepare.add_argument("--output", required=True)
+    prepare.set_defaults(func=command_planning_experiment)
+    experiment_run = planning_sub.add_parser("run", help="空间留出策略实验；相同配置自动续跑")
+    experiment_run.add_argument("--context", required=True)
+    experiment_run.add_argument("--output", required=True)
+    experiment_run.add_argument("--od-regions", type=Path, help="给已有快照补充 P0 评分几何时使用")
+    experiment_run.add_argument("--substation-distances", type=Path, help="给已有快照补充 P0 评分距离时使用")
+    experiment_run.add_argument("--seeds", type=int, nargs="+", default=[42, 43, 44])
+    experiment_run.add_argument("--budget", type=int, choices=range(1, 51), default=50)
+    experiment_run.add_argument("--max-model-calls", type=int, help="每个对照任务的规划模型调用上限")
+    experiment_run.add_argument("--max-input-tokens", type=int, help="每个对照任务的累计规划输入 Token 上限")
+    experiment_run.add_argument("--policy-rounds", type=int, choices=range(1, 6), default=5)
+    experiment_run.add_argument("--publish-policy", type=Path, help="把通过独立验证的模型策略写入指定 SQLite 策略库")
+    experiment_run.add_argument("--execute", action="store_true", help="调用已配置的模型API")
+    experiment_run.add_argument("--ahp-source", choices=("cached", "llm"), default="cached")
+    experiment_run.add_argument("--model")
+    experiment_run.add_argument("--provider")
+    experiment_run.add_argument("--input-price", type=float, help="每百万输入token美元单价")
+    experiment_run.add_argument("--output-price", type=float, help="每百万输出token美元单价")
+    experiment_run.add_argument("--connection-costs", type=float, nargs="*", default=[])
+    experiment_run.add_argument("--cost-source", default="")
+    experiment_run.set_defaults(func=command_planning_experiment)
+
+    quality = planning_sub.add_parser("evaluate-p0", help="用四项 P0 指标评价已保存的分阶段布局")
+    quality.add_argument("--experiment-dir", required=True, help="已有规划实验输出目录")
+    quality.add_argument("--od-regions", required=True, help="带 locations 标识的 OD 分区几何")
+    quality.add_argument("--substation-distances", help="已核实的泊位到最近变电站路网距离 JSON，单位 km")
+    quality.add_argument("--output", required=True)
+    quality.set_defaults(func=command_planning_experiment)
 
     evaluate = sub.add_parser("eval")
     evaluate.add_argument(
@@ -501,6 +734,15 @@ def build_parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--output", default="evaluation/results/retrieval_ablation")
     evaluate.set_defaults(func=command_eval)
     return parser
+
+
+def command_planning_experiment(args):
+    if args.action == "evaluate-p0":
+        from evaluation.planning_quality import command
+    else:
+        from evaluation.planning_experiment import command
+    _json_dump(command(args))
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -39,6 +39,11 @@ class POIStatisticsTool:
             parking_gdf.set_crs(self.latlon_crs, inplace=True)
         else:
             parking_gdf = parking_gdf.to_crs(self.latlon_crs)
+        # SpatiaLite 将单车位点保存为单元素多点，统计仍以该点为中心。
+        parking_gdf["geometry"] = parking_gdf.geometry.map(
+            lambda geometry: geometry.geoms[0]
+            if geometry is not None and geometry.geom_type == "MultiPoint" and len(geometry.geoms) == 1 else geometry
+        )
         if "ID" not in parking_gdf.columns:
             raise ValueError("Parking spot data must include an ID column")
         parking_gdf["RPS_id"] = parking_gdf["ID"].astype(str)

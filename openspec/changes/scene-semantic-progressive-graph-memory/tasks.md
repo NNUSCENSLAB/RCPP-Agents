@@ -3,7 +3,7 @@
 - [x] Add `GraphMemoryRepository` and graph constraints.
 - [x] Add immutable memory IDs, idempotent writes, current-version replacement, and facts.
 - [x] Add Scene condition validation and Scene→Semantic progressive retrieval.
-- [x] Remove aggregate-memory access from the LangGraph runtime.
+- [x] 运行时通过图仓储访问独立Scene与Semantic记忆版本。
 - [x] Add audited legacy migration and dry-run CLI.
 - [x] Add inspect, history, trace, and per-RPS route explanation CLI commands.
 - [x] Persist decisions, rules, runs, facts, and evidence paths.
