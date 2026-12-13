@@ -13,7 +13,7 @@ RCPP-Agents is a multi-agent framework for phased urban roadside charging planni
 
 Six agents coordinate task orchestration, environmental perception, suitability assessment, scenario evaluation, phased decision-making, and review.
 
-![RCPP-Agents architecture with six agents, phased deployment, and review feedback](docs/figures/rcpp-agents-architecture-illustrated.png)
+![RCPP-Agents architecture with six agents, phased deployment, and review feedback](docs/figures/rcpp-agents-architecture.png)
 
 *Figure 1. RCPP-Agents workflow from planning inputs to phased deployment. The green feedback path on the right connects plan review to strategy self-evolution.*
 
