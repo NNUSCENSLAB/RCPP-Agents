@@ -1,0 +1,50 @@
+--- a/rcpp_core/planning_search.py
++++ b/rcpp_core/planning_search.py
+@@ -18,2 +18,3 @@
+ from rcpp_core.planning_experience import scenario_rules, stage_conditions
++from rcpp_core.search_budget import low_yield_stop, proposal_limit
+ from rcpp_core.planning_tasks import gap_cost, prepare_search, quality_gaps, validate_targets
+@@ -250,3 +251,3 @@
+                   max_steps: int | None = None, memory_scope=None, max_model_calls=None, max_input_tokens=None,
+-                  task=None, role_feedback=True, scenario_evidence=()):
++                  task=None, role_feedback=True, scenario_evidence=(), limit_low_yield=False):
+     """逐步提交候选和评价，续跑复用原策略、工具会话与最佳方案。"""
+@@ -266,2 +267,3 @@
+     uses_tools = proposer is not None and hasattr(proposer, "complete")
++    limit_search = bool(limit_low_yield and targets and role_feedback and uses_tools)
+     adaptive = policy.scenarios is not None or bool(task)
+@@ -280,3 +282,3 @@
+     if uses_tools:
+-        identity["agent_handoff_version"] = 7
++        identity["agent_handoff_version"] = 8 if limit_search else 7
+     if adaptive:
+@@ -307,2 +309,8 @@
+                          "remaining_tokens": max_input_tokens - sum(r.get("prompt_tokens", 0) for r in prior)}
++        limited = False
++        if limit_search:
++            left = remaining["remaining_calls"]
++            remaining["remaining_calls"] = proposal_limit(left, max_evaluations - state["evaluations"],
++                                                          state["evaluations"])
++            limited = remaining["remaining_calls"] < left
+         try:
+@@ -314,2 +322,4 @@
+             sessions = store.entries("agent", session_id + "/")
++            if limited:
++                candidate["proposal_call_limit"] = remaining["remaining_calls"]
+             candidate["usage"] = summarize_sessions(sessions)
+@@ -346,2 +356,4 @@
+             row["agent_trace"] = candidate["agent_trace"]
++        if "proposal_call_limit" in candidate:
++            row["proposal_call_limit"] = candidate["proposal_call_limit"]
+         if candidate.get("agent_error"):
+@@ -426,2 +438,4 @@
+                 stop = "planning_budget_exhausted"
++        if limit_search and not stop:
++            stop = low_yield_stop(state["trace"], row)
+         if "review" in row and stop and stop != "quality_target_met":
+--- a/run_complexity.py
++++ b/run_complexity.py
+@@ -91,2 +91,3 @@
+                          max_model_calls=budget["calls"], max_input_tokens=budget["tokens"],
++                         limit_low_yield=True,
+                          task=task, proposer=model, thread_id=run_id, role_feedback=True)

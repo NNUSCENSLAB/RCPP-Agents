@@ -1,152 +1,43 @@
-# -*- coding: utf-8 -*-
-"""Review Agent metrics and data loading BaseTool registration."""
-from __future__ import annotations
-
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
-
-from tools.base import BaseTool, ToolCategory, ToolContext
+"""四指标工具共享同一冻结评价上下文。"""
+from tools.base import BaseTool, ToolCategory
 from tools.registry import register_tool
-from tools.review_tool.common import scored_candidates_to_planning_records
-from tools.review_tool.data_loader import ReviewDataLoader
-from tools.review_tool.dcr_metric_tool import DemandCoverageRateCalculator
-from tools.review_tool.eb_metric_tool import EconomicBenefitsCalculator
-from tools.review_tool.nle_metric_tool import NetworkLossEfficiencyCalculator
-from tools.review_tool.scr_metric_tool import ServiceCoverageRateCalculator
+from rcpp_core.planning_metrics import FrozenPlanningContext, evaluate_selection, reference_plan
 
 
-def _review_inputs(
-    scored_candidates: List[Dict[str, Any]],
-    scene_semantic_memory: Dict[str, Any],
-    poi_dir: str,
-) -> Tuple[Any, ...]:
-    """
-    Build planning records pass through scene_semantic_memory and load POI frames for review tools.
-    """
-    planning = scored_candidates_to_planning_records(scored_candidates)
-    loader = ReviewDataLoader(Path(poi_dir))
-    poi_gdf = loader.load_poi_data()
-    grid_gdf = loader.load_grid_points(poi_gdf)
-    return planning, scene_semantic_memory, poi_gdf, grid_gdf
+class _ReviewMetricTool(BaseTool):
+    category = ToolCategory.REVIEW
+    metric = ""
+
+    def run(self, ctx=None, *, scored_candidates, evaluation_context, stage=3, **kwargs):
+        context = (FrozenPlanningContext.from_dict(evaluation_context)
+                   if isinstance(evaluation_context, dict) else evaluation_context)
+        reference = reference_plan(context)
+        ref_ids = [rid for rows in reference[:stage] for rid in rows]
+        value = evaluate_selection(context, [c["rps_id"] for c in scored_candidates], ref_ids)[self.metric]
+        if ctx is not None:
+            ctx.set(self.metric, value)
+        return float(value)
 
 
 @register_tool
-class ReviewSCRTool(BaseTool):
+class ReviewSCRTool(_ReviewMetricTool):
     name = "review_scr"
-    category = ToolCategory.REVIEW
-
-    def run(
-        self,
-        ctx: Optional[ToolContext] = None,
-        *,
-        scored_candidates: List[Dict[str, Any]],
-        scene_semantic_memory: Dict[str, Any],
-        poi_dir: str,
-        **kwargs: Any,
-    ) -> float:
-        """
-        Compute Service Coverage Rate (SCR) for Review Agent.
-        """
-        planning, scene_semantic_memory, poi_gdf, grid_gdf = _review_inputs(
-            scored_candidates, scene_semantic_memory, poi_dir
-        )
-        score = float(
-            ServiceCoverageRateCalculator().calculate(
-                planning, scene_semantic_memory, poi_gdf, grid_gdf
-            )
-        )
-        if ctx is not None:
-            ctx.set("scr", score)
-        return score
+    metric = "scr"
 
 
 @register_tool
-class ReviewDCRTool(BaseTool):
+class ReviewDCRTool(_ReviewMetricTool):
     name = "review_dcr"
-    category = ToolCategory.REVIEW
-
-    def run(
-        self,
-        ctx: Optional[ToolContext] = None,
-        *,
-        scored_candidates: List[Dict[str, Any]],
-        scene_semantic_memory: Dict[str, Any],
-        poi_dir: str,
-        **kwargs: Any,
-    ) -> float:
-        """
-        Compute Demand Coverage Rate (DCR) for Review Agent.
-        """
-        planning, scene_semantic_memory, poi_gdf, grid_gdf = _review_inputs(
-            scored_candidates, scene_semantic_memory, poi_dir
-        )
-        score = float(
-            DemandCoverageRateCalculator().calculate(
-                planning, scene_semantic_memory, poi_gdf, grid_gdf
-            )
-        )
-        if ctx is not None:
-            ctx.set("dcr", score)
-        return score
+    metric = "dcr"
 
 
 @register_tool
-class ReviewNLETool(BaseTool):
+class ReviewNLETool(_ReviewMetricTool):
     name = "review_nle"
-    category = ToolCategory.REVIEW
-
-    def run(
-        self,
-        ctx: Optional[ToolContext] = None,
-        *,
-        scored_candidates: List[Dict[str, Any]],
-        scene_semantic_memory: Dict[str, Any],
-        poi_dir: str,
-        existing_rcp_path: Optional[str] = None,
-        **kwargs: Any,
-    ) -> float:
-        """
-        Compute Network Loss Efficiency (NLE) for Review Agent.
-        """
-        planning, scene_semantic_memory, poi_gdf, grid_gdf = _review_inputs(
-            scored_candidates, scene_semantic_memory, poi_dir
-        )
-        er = Path(existing_rcp_path) if existing_rcp_path else None
-        score = float(
-            NetworkLossEfficiencyCalculator(existing_rcp_path=er).calculate(
-                planning, scene_semantic_memory, poi_gdf, grid_gdf
-            )
-        )
-        if ctx is not None:
-            ctx.set("nle", score)
-        return score
+    metric = "nle"
 
 
 @register_tool
-class ReviewEBTool(BaseTool):
+class ReviewEBTool(_ReviewMetricTool):
     name = "review_eb"
-    category = ToolCategory.REVIEW
-
-    def run(
-        self,
-        ctx: Optional[ToolContext] = None,
-        *,
-        scored_candidates: List[Dict[str, Any]],
-        scene_semantic_memory: Dict[str, Any],
-        poi_dir: str,
-        **kwargs: Any,
-    ) -> float:
-        """
-        Compute Economic Benefits (EB) for Review Agent.
-        """
-        planning, scene_semantic_memory, poi_gdf, grid_gdf = _review_inputs(
-            scored_candidates, scene_semantic_memory, poi_dir
-        )
-        score = float(
-            EconomicBenefitsCalculator().calculate(
-                planning, scene_semantic_memory, poi_gdf, grid_gdf
-            )
-        )
-        if ctx is not None:
-            ctx.set("eb", score)
-        return score
+    metric = "eb"

@@ -43,6 +43,8 @@ class ModelDeployment:
 
 _OLD_ROOT = f"{DEFAULT_WORKSPACE}/Qwen2.5-VL"
 _NEW_ROOT = os.getenv("RCPP_QWEN3_ROOT", f"{DEFAULT_WORKSPACE}/models")
+_QWEN3_SEMANTIC_BASE = os.getenv("RCPP_SEMANTIC_QWEN3_BASE", "Qwen/Qwen3-8B")
+SEMANTIC_REASONING_MODEL = "semantic_qwen3_8b_reasoning"
 
 MODEL_REGISTRY: Dict[str, ModelDeployment] = {
     "scene_qwen25_current": ModelDeployment(
@@ -77,14 +79,24 @@ MODEL_REGISTRY: Dict[str, ModelDeployment] = {
             "checkpoints_20251223_072424"
         ),
         family="qwen2_5",
-        stage="production",
+        stage="baseline",
         max_length=2048,
         max_new_tokens=512,
+    ),
+    SEMANTIC_REASONING_MODEL: ModelDeployment(
+        key=SEMANTIC_REASONING_MODEL,
+        kind="semantic",
+        base_model=_QWEN3_SEMANTIC_BASE,
+        family="qwen3",
+        stage="production",
+        max_length=1024,
+        max_new_tokens=160,
+        evidence_source="rules_with_model_reasoning",
     ),
     "semantic_qwen3_8b_qlora": ModelDeployment(
         key="semantic_qwen3_8b_qlora",
         kind="semantic",
-        base_model=os.getenv("RCPP_SEMANTIC_QWEN3_BASE", "Qwen/Qwen3-8B"),
+        base_model=_QWEN3_SEMANTIC_BASE,
         adapter_path=os.getenv(
             "RCPP_SEMANTIC_QWEN3_ADAPTER", f"{_NEW_ROOT}/adapters/semantic_qwen3_8b_qlora"
         ),
@@ -97,7 +109,7 @@ MODEL_REGISTRY: Dict[str, ModelDeployment] = {
 
 DEFAULT_MODEL_KEYS: Dict[MemoryKind, str] = {
     "scene": "scene_qwen25_current",
-    "semantic": "semantic_qwen25_current",
+    "semantic": SEMANTIC_REASONING_MODEL,
 }
 MODEL_KEY_ENV: Dict[MemoryKind, str] = {
     "scene": "RCPP_SCENE_MODEL_KEY",
@@ -135,6 +147,8 @@ def get_deployment(
     deployment = MODEL_REGISTRY[selected]
     if deployment.kind != kind:
         raise ValueError(f"Model {selected!r} is for {deployment.kind}, not {kind}")
+    if selected == SEMANTIC_REASONING_MODEL and adapter_path:
+        raise ValueError("Qwen3 语义推理默认部署只加载原始权重。评估 LoRA 时请选择对应模型键。")
     if base_model is not None or adapter_path is not None:
         deployment = replace(
             deployment,

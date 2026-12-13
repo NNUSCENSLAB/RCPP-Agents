@@ -1,14 +1,12 @@
-"""Explicit planning edges and the human review boundary."""
+"""业务阶段调度与人工复核接口。"""
 from __future__ import annotations
 
 from typing import Any, Callable, Mapping
-from langgraph.graph import END, START, StateGraph
-from langgraph.types import interrupt
-
 from rcpp_core.execution_journal import fingerprint
 from rcpp_core.graph_memory_repository import assess_scene
+from rcpp_core.run_store import AwaitingReview, RunStore, StageCoordinator
 
-WORKFLOW_VERSION = 2
+WORKFLOW_VERSION = 6
 
 
 def validate_review(payload: Mapping[str, Any], pending: list[dict[str, Any]],
@@ -41,7 +39,22 @@ def validate_review(payload: Mapping[str, Any], pending: list[dict[str, Any]],
 
 
 def make_human_review_node(repository: Any):
-    def node(state):
+    class HumanReview:
+        def __call__(self, state):
+            pending = state.get("pending_scene_reviews") or []
+            if not pending:
+                return {}
+            instruction = state["global_instruction"]
+            area = state["spatialite_context"]["area"]
+            token = fingerprint({"run_id": instruction["run_id"], "area": area, "pending": pending})
+            return AwaitingReview({"kind": "scene_review", "run_id": instruction["run_id"], "area": area,
+                                   "review_token": token, "pending": pending,
+                                   "actions": ["exclude", "correct_scene"]})
+
+        def resume(self, state, payload):
+            return apply_review(state, payload)
+
+    def apply_review(state, payload):
         pending = state.get("pending_scene_reviews") or []
         if not pending:
             return {}
@@ -49,9 +62,6 @@ def make_human_review_node(repository: Any):
         run_id = instruction["run_id"]
         area = state["spatialite_context"]["area"]
         token = fingerprint({"run_id": run_id, "area": area, "pending": pending})
-        payload = interrupt({"kind": "scene_review", "run_id": run_id, "area": area,
-                             "review_token": token, "pending": pending,
-                             "actions": ["exclude", "correct_scene"]})
         decisions = validate_review(payload, pending, token)
         # Validate the whole submission before performing any side effects.
         excluded = set(instruction.get("excluded_rps") or [])
@@ -73,27 +83,65 @@ def make_human_review_node(repository: Any):
         repository.append_decisions(run_id, rows)
         return {"global_instruction": {**instruction, "excluded_rps": sorted(excluded)},
                 "pending_scene_reviews": [], "workflow_status": "scene_review_resolved"}
-    return node
+    return HumanReview()
 
 
-def compile_planning_graph(state_type: Any, nodes: Mapping[str, Callable], *, checkpointer: Any = None):
-    graph = StateGraph(state_type)
-    for name, node in nodes.items():
-        graph.add_node(name, node)
-    graph.add_edge(START, "TaskOrchestration")
-    graph.add_edge("TaskOrchestration", "EnvironmentPerception")
-    graph.add_conditional_edges("EnvironmentPerception",
-        lambda state: "HumanReview" if state.get("pending_scene_reviews") else "SuitabilityAssessment",
-        {name: name for name in ("HumanReview", "SuitabilityAssessment")})
-    graph.add_edge("HumanReview", "EnvironmentPerception")
-    for left, right in (
-        ("SuitabilityAssessment", "MultiScenarioEvaluation"),
-        ("MultiScenarioEvaluation", "PhasedDecisionMaking"),
-        ("PhasedDecisionMaking", "MemoryUpdate"),
-        ("MemoryUpdate", "Review"),
-    ):
-        graph.add_edge(left, right)
-    graph.add_conditional_edges("Review",
-        lambda state: "MultiScenarioEvaluation" if state.get("should_readjust_weights") else END,
-        {"MultiScenarioEvaluation": "MultiScenarioEvaluation", END: END})
-    return graph.compile(checkpointer=checkpointer)
+def scenario_nodes(nodes):
+    assess, review = nodes["SuitabilityAssessment"], nodes["Review"]
+
+    def start(instruction, scenario):
+        return {**instruction, "scenario": scenario, "run_id": f"{instruction['round_run_id']}.{scenario}"}
+
+    def shared_assessment(state):
+        patch = assess(state)
+        instruction = state.get("global_instruction") or {}
+        if scenarios := instruction.get("scenarios"):
+            instruction = {**instruction, "round_run_id": instruction["run_id"]}
+            patch.update(global_instruction=start(instruction, scenarios[0]), scenario=scenarios[0], scenario_results={})
+        return patch
+
+    def branch_review(state):
+        patch = review(state)
+        instruction = state.get("global_instruction") or {}
+        scenarios = instruction.get("scenarios")
+        patch["single_decision"] = None
+        if not scenarios or patch.get("should_readjust_weights"):
+            return patch
+        current = state["scenario"]
+        results = {**state["scenario_results"], current: {"status": patch.get("workflow_status"),
+                   "phased_strategy": state["phased_strategy"], "review_result": patch.get("review_result")}}
+        index = scenarios.index(current) + 1
+        patch.update(scenario_results=results, has_next_scenario=index < len(scenarios))
+        if patch["has_next_scenario"]:
+            following = scenarios[index]
+            context = {k: v for k, v in (state.get("planning_context") or {}).items() if k not in {"locked_start", "excluded_ids"}}
+            patch.update(scenario=following, global_instruction=start(instruction, following), planning_context=context,
+                         iteration_count=0, review_feedback="", should_readjust_weights=False,
+                         scenario_mcda_weights={}, scenario_weighting={}, phased_strategy={}, review_result=None)
+        return patch
+
+    def metered(handler):
+        def run(state):
+            from rcpp_core.task_usage import usage_section
+            with usage_section("planning"):
+                return handler(state)
+        return run
+
+    planning = {name: metered(nodes[name]) for name in ("MultiScenarioEvaluation", "PhasedDecisionMaking", "MemoryUpdate")}
+    return {**nodes, **planning, "SuitabilityAssessment": shared_assessment, "Review": metered(branch_review)}
+
+
+def create_planning_coordinator(nodes: Mapping[str, Callable], *, store: RunStore | None = None, reducers=None):
+    nodes = scenario_nodes(nodes)
+    transitions = {
+        "TaskOrchestration": "EnvironmentPerception",
+        "EnvironmentPerception": lambda s: "HumanReview" if s.get("pending_scene_reviews") else "SuitabilityAssessment",
+        "HumanReview": "EnvironmentPerception",
+        "SuitabilityAssessment": "MultiScenarioEvaluation",
+        "MultiScenarioEvaluation": "PhasedDecisionMaking",
+        "PhasedDecisionMaking": "MemoryUpdate",
+        "MemoryUpdate": "Review",
+        "Review": lambda s: "MultiScenarioEvaluation" if s.get("should_readjust_weights") or s.get("has_next_scenario") else None,
+    }
+    return StageCoordinator(nodes, transitions, "TaskOrchestration", store or RunStore(),
+                            definition={"runtime_version": WORKFLOW_VERSION}, reducers=reducers)

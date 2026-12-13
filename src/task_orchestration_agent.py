@@ -116,7 +116,7 @@ class TaskOrchestrationAgent:
         model: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Parse one natural-language sentence into a global_instruction dict for the RCPP-Agent run.
+        Parse one natural-language sentence into a global_instruction dict for the RCPP-Agents run.
         """
         stripped = (text or "").strip()
         if not stripped:
@@ -241,6 +241,10 @@ class TaskOrchestrationAgent:
             spatialite_context["road_network_shp"] = _resolve_data_path(
                 road_network_shp, workspace_path
             )
+        elif area_slug == "gulou" and adr_resolved:
+            gulou_road_network = Path(adr_resolved) / "roads" / "gulou_roads_merge.shp"
+            if gulou_road_network.is_file():
+                spatialite_context["road_network_shp"] = str(gulou_road_network)
 
         logger.info(
             "Task decomposition completed: area=%s scenario=%s time_horizon=%s -> spatialite_context is ready",

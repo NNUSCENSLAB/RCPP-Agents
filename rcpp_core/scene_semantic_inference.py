@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, cast
@@ -17,7 +18,7 @@ from rcpp_core.memory_schema import (
     validate_scene_memory,
     validate_semantic_memory,
 )
-from rcpp_core.model_registry import ModelDeployment
+from rcpp_core.model_registry import ModelDeployment, SEMANTIC_REASONING_MODEL
 from rcpp_core.prompts import SCENE_SYSTEM_PROMPT, SEMANTIC_SYSTEM_PROMPT
 from rcpp_core.semantic_rules import (
     deterministic_semantic_memory,
@@ -72,6 +73,97 @@ def _first_user_content(item: Dict[str, Any]) -> str:
     raise ValueError("Inference record has no user message")
 
 
+def _complete_records(records, predict):
+    results = [None] * len(records)
+    prompts = {}
+    for i, record in enumerate(records):
+        try:
+            prompts[i] = next(record)
+        except StopIteration as done:
+            results[i] = done.value
+    while prompts:
+        responses = predict(list(prompts.values()))
+        if len(responses) != len(prompts):
+            raise ValueError("The model returned a different number of results than inputs.")
+        for i, response in zip(list(prompts), responses):
+            try:
+                prompts[i] = (records[i].throw(response) if isinstance(response, Exception)
+                              else records[i].send(response))
+            except StopIteration as done:
+                results[i] = done.value
+                del prompts[i]
+    return results
+
+
+def _generated_lengths(rows, eos, pad):
+    endings = set(eos if isinstance(eos, (list, tuple)) else [eos])
+    lengths = []
+    for row in rows.tolist():
+        end = next((i + 1 for i, token in enumerate(row) if token in endings), None)
+        lengths.append(end if end is not None else sum(token != pad for token in row))
+    return lengths
+
+
+def _generate_batch(model, inputs, kind, *, tokenizer, max_new_tokens, **generation_options):
+    import torch
+    from rcpp_core.task_usage import model_call
+
+    input_tokens = int(inputs["attention_mask"].sum().item())
+    with model_call(kind, input_tokens) as usage, torch.no_grad():
+        output = model.generate(
+            **inputs, max_new_tokens=max_new_tokens, do_sample=False,
+            eos_token_id=tokenizer.eos_token_id, pad_token_id=tokenizer.pad_token_id,
+            **generation_options,
+        )
+        generated = output[:, inputs["input_ids"].shape[-1]:]
+        usage["output_tokens"] = sum(_generated_lengths(generated, tokenizer.eos_token_id, tokenizer.pad_token_id))
+        usage["batch_size"] = int(inputs["input_ids"].shape[0])
+    return generated
+
+
+def _scene_predict_many(prompts, model, processor, tokenizer):
+    from qwen_vl_utils import process_vision_info
+
+    processor.tokenizer.padding_side = "left"
+    texts, images, videos, positions = [], [], [], []
+    responses = [None] * len(prompts)
+    for i, messages in enumerate(prompts):
+        try:
+            text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+            image_inputs, video_inputs = process_vision_info(messages)
+        except (OSError, ValueError) as exc:
+            responses[i] = exc
+            continue
+        positions.append(i)
+        texts.append(text)
+        images.extend(image_inputs or [])
+        videos.extend(video_inputs or [])
+    if positions:
+        inputs = processor(text=texts, images=images or None, videos=videos or None,
+                           padding=True, return_tensors="pt").to("cuda")
+        generated = _generate_batch(model, inputs, "scene", tokenizer=tokenizer,
+                                    max_new_tokens=512, repetition_penalty=1.2)
+        decoded = processor.batch_decode(generated, skip_special_tokens=True, clean_up_tokenization_spaces=False)
+        for i, text in zip(positions, decoded):
+            responses[i] = text.strip()
+    return responses
+
+
+def _semantic_predict_many(prompts, model, tokenizer, max_new_tokens, max_length, *,
+                           system_prompt=SEMANTIC_SYSTEM_PROMPT):
+    import torch
+
+    tokenizer.padding_side = "left"
+    messages = [[{"role": "system", "content": system_prompt},
+                 {"role": "user", "content": prompt}] for prompt in prompts]
+    texts = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+    inputs = tokenizer(texts, return_tensors="pt", padding=True, truncation=True, max_length=max_length)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    inputs = {key: value.to(device) for key, value in inputs.items()}
+    generated = _generate_batch(model, inputs, "semantic", tokenizer=tokenizer, max_new_tokens=max_new_tokens)
+    return [value.strip() for value in tokenizer.batch_decode(generated, skip_special_tokens=True)]
+
+
 def _scene_predict(messages: List[Dict], model, processor, tokenizer) -> str:
     """
     Run one vision-language decode and return the generated text string only.
@@ -92,7 +184,8 @@ def _scene_predict(messages: List[Dict], model, processor, tokenizer) -> str:
         return_tensors="pt",
     )
     inputs = inputs.to("cuda")
-    with torch.no_grad():
+    from rcpp_core.task_usage import model_call
+    with model_call("scene", inputs.input_ids.shape[-1]) as usage, torch.no_grad():
         generated_ids = model.generate(
             **inputs,
             max_new_tokens=512,
@@ -101,6 +194,7 @@ def _scene_predict(messages: List[Dict], model, processor, tokenizer) -> str:
             eos_token_id=tokenizer.eos_token_id,
             pad_token_id=tokenizer.pad_token_id,
         )
+        usage["output_tokens"] = int(generated_ids.shape[-1] - inputs.input_ids.shape[-1])
     generated_ids_trimmed = [
         out_ids[len(in_ids):] for in_ids, out_ids in zip(inputs.input_ids, generated_ids)
     ]
@@ -239,7 +333,8 @@ def _semantic_generate_one(
     inputs = tokenizer(prompt_text, return_tensors="pt", truncation=True, max_length=max_length)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     inputs = {k: v.to(device) for k, v in inputs.items()}
-    with torch.no_grad():
+    from rcpp_core.task_usage import model_call
+    with model_call("semantic", inputs["input_ids"].shape[-1]) as usage, torch.no_grad():
         outputs = model.generate(
             **inputs,
             max_new_tokens=max_new_tokens,
@@ -247,6 +342,7 @@ def _semantic_generate_one(
             eos_token_id=tokenizer.eos_token_id,
             pad_token_id=tokenizer.pad_token_id,
         )
+        usage["output_tokens"] = int(outputs.shape[-1] - inputs["input_ids"].shape[-1])
     gen_ids = outputs[0][inputs["input_ids"].shape[-1]:]
     return tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
 
@@ -305,11 +401,8 @@ def _load_scene_bundle(base_path: str, adapter_path: str, family: str = "auto"):
 
 
 def _load_semantic_bundle(base_path: str, adapter_path: str):
-    """
-    Load semantic base weights and LoRA adapter as one text model and tokenizer in reasoning model.
-    """
+    """Load a text model and its tokenizer, with an adapter when selected."""
     import torch
-    from peft.peft_model import PeftModel
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
@@ -327,6 +420,8 @@ def _load_semantic_bundle(base_path: str, adapter_path: str):
     )
     model = base_model
     if adapter_path:
+        from peft.peft_model import PeftModel
+
         logger.info("Loading semantic adapter: %s", adapter_path)
         model = PeftModel.from_pretrained(
             base_model,
@@ -345,6 +440,7 @@ def run_scene_inference_file(
     adapter_path: str,
     bundle_cache: Dict[Tuple[str, str], Tuple[Any, Any, Any]],
     deployment: Optional[ModelDeployment] = None,
+    *, batch_size: int = 1,
 ) -> None:
     """
     Loop a JSON array of image and conversation items through the MLLM for scene memory inference.
@@ -359,8 +455,7 @@ def run_scene_inference_file(
 
     test_dataset = _load_records(input_file)
 
-    inference_results: List[Dict] = []
-    for i, item in enumerate(test_dataset):
+    def scene_record(i, item):
         try:
             runtime_started = _start_runtime_measurement()
             images = item.get("images") or []
@@ -386,7 +481,7 @@ def run_scene_inference_file(
             pred_json: Optional[Dict[str, Any]] = None
             validation_errors: list[str] = []
             for attempt in range(2):
-                response = _scene_predict(messages, model, processor, tokenizer)
+                response = yield messages
                 pred_json, is_valid = _parse_and_validate_scene_json(response, i + 1)
                 validation_errors = (
                     validate_scene_memory(pred_json) if is_valid and pred_json is not None else ["invalid JSON"]
@@ -441,17 +536,28 @@ def run_scene_inference_file(
                     ensure_ascii=False,
                 )
                 result_item["conversations"].append({"from": "gpt", "value": err})
-            inference_results.append(result_item)
+            return result_item
         except Exception as e:
             logger.exception("Scene sample %s failed: %s", i + 1, e)
-            inference_results.append(
-                {
-                    "image": item.get("image", ""),
-                    "metadata": dict(item.get("metadata") or {}),
-                    "conversations": item.get("conversations", [])[:1]
-                    + [{"from": "gpt", "value": json.dumps({"error": str(e)}, ensure_ascii=False)}],
-                }
-            )
+            return {
+                "image": item.get("image", ""),
+                "metadata": dict(item.get("metadata") or {}),
+                "conversations": item.get("conversations", [])[:1]
+                + [{"from": "gpt", "value": json.dumps({"error": str(e)}, ensure_ascii=False)}],
+            }
+
+    def predict(prompts):
+        if batch_size == 1:
+            try:
+                return [_scene_predict(prompts[0], model, processor, tokenizer)]
+            except Exception as exc:
+                return [exc]
+        return _scene_predict_many(prompts, model, processor, tokenizer)
+
+    inference_results = []
+    for start in range(0, len(test_dataset), batch_size):
+        records = [scene_record(i, test_dataset[i]) for i in range(start, min(start + batch_size, len(test_dataset)))]
+        inference_results.extend(_complete_records(records, predict))
 
     out_path = Path(output_file)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -470,6 +576,7 @@ def run_semantic_inference_file(
     max_length: int = 1024,
     deployment: Optional[ModelDeployment] = None,
     evaluation_mode: bool = False,
+    *, batch_size: int = 1,
 ) -> None:
     """
     Loop a JSON array of records with a first user message through the LLM for semantic memory inference.
@@ -479,10 +586,35 @@ def run_semantic_inference_file(
         bundle_cache[key] = _load_semantic_bundle(base_path, adapter_path)
     model, tokenizer = bundle_cache[key]
 
+    from rcpp_core.semantic_rules import SEMANTIC_REASONING_SYSTEM_PROMPT, semantic_reasoning_prompt
+    reasoning_only = deployment is not None and deployment.key == SEMANTIC_REASONING_MODEL
     data = _load_records(input_file)
 
-    out_items: List[Dict] = []
-    for idx, item in enumerate(data):
+    def reasoning_record(item):
+        started = _start_runtime_measurement()
+        user_msg = _first_user_content(item)
+        summary = extract_statistical_summary(user_msg)
+        memory = deterministic_semantic_memory(summary)
+        facts = memory["rule_facts"]
+        response = yield semantic_reasoning_prompt(facts["labels"], facts["evidence"].get("employment_activity_score"))
+        decoded = _extract_json_from_text(response)
+        reasoning = decoded.get("semantic_reasoning") if decoded else None
+        valid = isinstance(reasoning, str) and bool(reasoning.strip())
+        memory["semantic_reasoning"] = reasoning.strip() if valid else None
+        memory["_meta"] = build_memory_metadata(
+            base_model=deployment.base_model,
+            adapter_version=deployment.adapter_version,
+            quality=quality_score("semantic", [], memory),
+            evidence_source="rules_with_model_reasoning" if valid else "deterministic_rules",
+        )
+        memory["_meta"]["runtime"] = _finish_runtime_measurement(started)
+        return {
+            "metadata": dict(item.get("metadata") or {}),
+            "messages": [{"role": "user", "content": user_msg},
+                         {"role": "assistant", "content": json.dumps(memory, ensure_ascii=False)}],
+        }
+
+    def semantic_record(idx, item):
         runtime_started = _start_runtime_measurement()
         user_msg = _first_user_content(item)
         summary = extract_statistical_summary(user_msg)
@@ -502,7 +634,7 @@ def run_semantic_inference_file(
                     "\n\nPrevious response was invalid. Return corrected JSON only. Errors: "
                     + "; ".join(validation_errors)
                 )
-            response = _semantic_generate_one(model, tokenizer, prompt, max_new_tokens, max_length)
+            response = yield prompt
             parsed = _extract_json_from_text(response)
             if parsed is not None:
                 parsed.setdefault("rps_id", str(summary.get("rps_id") or ""))
@@ -554,17 +686,29 @@ def run_semantic_inference_file(
         )
         parsed["_meta"]["runtime"] = _finish_runtime_measurement(runtime_started)
         pred = json.dumps(parsed, ensure_ascii=False)
-        out_items.append(
-            {
-                "metadata": dict(item.get("metadata") or {}),
-                "messages": [
-                    {"role": "user", "content": user_msg},
-                    {"role": "assistant", "content": pred},
-                ]
-            }
+        return {
+            "metadata": dict(item.get("metadata") or {}),
+            "messages": [{"role": "user", "content": user_msg}, {"role": "assistant", "content": pred}],
+        }
+
+    def predict(prompts):
+        if reasoning_only:
+            return _semantic_predict_many(
+                prompts, model, tokenizer, max_new_tokens, max_length,
+                system_prompt=SEMANTIC_REASONING_SYSTEM_PROMPT,
+            )
+        if batch_size == 1:
+            return [_semantic_generate_one(model, tokenizer, prompts[0], max_new_tokens, max_length)]
+        return _semantic_predict_many(prompts, model, tokenizer, max_new_tokens, max_length)
+
+    out_items = []
+    for start in range(0, len(data), batch_size):
+        items = data[start:start + batch_size]
+        records = (
+            [reasoning_record(item) for item in items] if reasoning_only
+            else [semantic_record(start + i, item) for i, item in enumerate(items)]
         )
-        if (idx + 1) % 50 == 0:
-            logger.info("Semantic inference %s / %s", idx + 1, len(data))
+        out_items.extend(_complete_records(records, predict))
 
     out_path = Path(output_file)
     out_path.parent.mkdir(parents=True, exist_ok=True)

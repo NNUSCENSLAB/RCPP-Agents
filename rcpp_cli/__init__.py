@@ -1,1 +1,1 @@
-"""Command-line interface for RCPP-Agent."""
+"""Command-line interface for RCPP-Agents."""

@@ -8,6 +8,7 @@ import os
 from typing import Any, Callable, Dict, Mapping, Optional
 
 from configs.data_config import DEFAULT_WORKSPACE, path_output_environment_perception_agent
+from rcpp_core.agent_runtime import AgentBudgetExceeded
 from rcpp_core.execution_journal import ExecutionJournal, file_fingerprint, fingerprint, run_directory
 from rcpp_core.graph_memory_repository import GraphMemoryRepository, assess_scene, assess_semantic
 from rcpp_core.memory_refresh import TargetedMemoryRefresher
@@ -48,6 +49,9 @@ class EnvironmentPerceptionAgent:
             raise ValueError("Runtime JSON memory input is disabled; use rcpp memory migrate")
         run_id = str(global_instruction.get("run_id") or "unknown")
         journal = ExecutionJournal(run_directory(run_id) / "execution.sqlite")
+        batch_size = global_instruction.get("perception_batch_size", 1)
+        if type(batch_size) is not int or batch_size < 1:
+            raise ValueError("Perception batch size must be a positive integer.")
         excluded = set(global_instruction.get("excluded_rps") or [])
         rps_rows = [r for r in repository.list_rps(area) if r["rps_id"] not in excluded]
         if not rps_rows and not excluded:
@@ -55,17 +59,28 @@ class EnvironmentPerceptionAgent:
         ids = [r["rps_id"] for r in rps_rows]
         records, events = repository.load_progressive_context(area, ids) if ids else ({}, [])
         # Fingerprints invalidate receipts after changing source data, model configuration or code.
+        from rcpp_core.postgis_spatial import configured, source_revision
+
         root = Path(__file__).resolve().parents[1]
         revision = {
             "database": file_fingerprint(str(spatialite_context.get("db_path") or "")),
             "database_wal": file_fingerprint(str(spatialite_context.get("db_path") or "") + "-wal"),
-            "context": spatialite_context,
+            "context": spatialite_context, "batch_size": batch_size,
             "code": [file_fingerprint(root / p) for p in (
                 "rcpp_core/prompts.py", "rcpp_core/memory_refresh.py", "rcpp_core/semantic_rules.py",
                 "rcpp_core/scene_semantic_inference.py", "rcpp_core/memory_schema.py")],
         }
+        if configured():
+            revision["postgis_import"] = source_revision(area)
+        quality = global_instruction.get("quality_inputs") or {}
+        semantic_inputs = {}
+        if quality.get("activity_basis") == "employment":
+            from rcpp_core.planning_data import employment_scores
+
+            semantic_inputs["employment_activity_scores"] = employment_scores(quality, ids)
+            revision.update(semantic_inputs)
         input_revision = fingerprint(revision)
-        context = {**spatialite_context, "run_id": run_id, "input_revision": input_revision}
+        context = {**spatialite_context, **semantic_inputs, "run_id": run_id, "input_revision": input_revision}
         refresh_events = []
         journal_hits = 0
         row_by_id = {r["rps_id"]: r for r in rps_rows}
@@ -74,6 +89,7 @@ class EnvironmentPerceptionAgent:
         for kind in ("scene", "semantic"):
             targets = [e for e in events if e["layer"] == kind and e["action"] == f"refresh_{kind}"]
             targets_by_layer[kind] = [e["rps_id"] for e in targets]
+            groups = {}
             for event in targets:
                 rid = event["rps_id"]
                 route_context = RoutingContext(
@@ -88,59 +104,54 @@ class EnvironmentPerceptionAgent:
                                        "context": asdict(route_context), "decision": route.to_dict()})
                 if route.action == "human_review":
                     continue
-                worker_context = {**context, "model_key": route.production_model,
-                                  "rules_only": route.action == "rule_fallback",
-                                  "shadow_enabled": bool(route.shadow_model)}
-                deployment = (get_deployment(kind, route.production_model,
-                    base_model=self.model_settings.get(f"{kind}_base_model"),
-                    adapter_path=self.model_settings.get(f"{kind}_adapter_path"))
-                    if route.production_model else None)
-                source = row_by_id[rid]
-                image_paths = [local_images.get(Path(str(p).replace("\\", "/")).name, str(p))
-                               for p in source.get("source_images", [])] if kind == "scene" else []
-                images = [file_fingerprint(p) for p in image_paths]
+                group = (route.production_model, route.action == "rule_fallback", bool(route.shadow_model))
+                groups.setdefault(group, []).append(rid)
 
-                def compute():
-                    try:
-                        callback = self.scene_refresher if kind == "scene" else self.semantic_refresher
-                        if callback:
-                            output = callback(area, [rid], worker_context)
-                        elif kind == "scene":
-                            output = self.targeted_refresher.refresh_scene(area, [rid], worker_context, rps_records=rps_rows)
-                        else:
-                            output = self.targeted_refresher.refresh_semantic(area, [rid], worker_context)
-                        memory = output.get(rid)
-                        if not memory:
-                            return {"error": "refresh returned no memory"}
-                        assessment = assess_scene(memory) if kind == "scene" else assess_semantic(memory)
-                        if assessment.state != "fresh":
-                            return {"error": "; ".join(assessment.reasons), "invalid_memory": memory}
-                        return {"memory": memory}
-                    except Exception as exc:
-                        return {"error": f"{type(exc).__name__}: {exc}"}
-
-                # The extractor already performs its constrained JSON retry. Journal the complete
-                # per-RPS extraction so completed calls are not repeated after a graph-write crash.
-                outcome, cached, key = journal.execute(f"{area}/{kind}/{rid}", {
-                    "revision": input_revision, "source": source, "images": images,
-                    "model": asdict(deployment) if deployment else "deterministic_rules",
-                    "route": {"rules_only": worker_context["rules_only"]},
-                }, compute)
-                journal_hits += int(cached)
-                memory = outcome.get("memory")
-                if memory:
-                    meta = memory.get("_meta") or {}
-                    payload = {k: v for k, v in memory.items() if k != "_meta"}
-                    append = repository.append_scene_memory if kind == "scene" else repository.append_semantic_memory
-                    append(area, rid, payload, memory_id=f"runtime-{key}",
-                           base_model=meta.get("base_model") or (deployment.base_model if deployment else "deterministic_rules"),
-                           adapter_version=meta.get("adapter_version") or (deployment.adapter_version if deployment else "none"),
-                           evidence_source=meta.get("evidence_source") or f"runtime_{kind}_refresh",
-                           source_images=image_paths,
-                           generated_at=meta.get("generated_at"))
-                refresh_events.append({"rps_id": rid, "layer": kind, "action": "refresh_attempt",
-                                       "result": "written" if memory else "failed", "journal_reused": cached,
-                                       "execution_key": key, "reason": outcome.get("error", "")})
+            try:
+                for (model_key, rules_only, shadow), selected in groups.items():
+                    worker_context = {**context, "model_key": model_key, "rules_only": rules_only,
+                                      "shadow_enabled": shadow, "batch_size": batch_size}
+                    deployment = (get_deployment(kind, model_key,
+                        base_model=self.model_settings.get(f"{kind}_base_model"),
+                        adapter_path=self.model_settings.get(f"{kind}_adapter_path"))
+                        if model_key else None)
+                    wave_size = batch_size
+                    if not rules_only:
+                        wave_size *= self.targeted_refresher.inference_batches_per_wave
+                    for start in range(0, len(selected), wave_size):
+                        jobs, image_paths_by_id = {}, {}
+                        for rid in selected[start:start + wave_size]:
+                            source = row_by_id[rid]
+                            image_paths = [local_images.get(Path(str(p).replace("\\", "/")).name, str(p))
+                                           for p in source.get("source_images", [])] if kind == "scene" else []
+                            image_paths_by_id[rid] = image_paths
+                            jobs[rid] = (f"{area}/{kind}/{rid}", {
+                                "revision": input_revision, "source": source,
+                                "images": [file_fingerprint(p) for p in image_paths],
+                                "model": asdict(deployment) if deployment else "deterministic_rules",
+                                "route": {"rules_only": rules_only},
+                            })
+                        outcomes = journal.execute_many(jobs, lambda pending: self._refresh(
+                            kind, area, pending, worker_context, rps_rows))
+                        append = repository.append_scene_memory if kind == "scene" else repository.append_semantic_memory
+                        for rid in jobs:
+                            outcome, cached, key = outcomes[rid]
+                            journal_hits += int(cached)
+                            memory = outcome.get("memory")
+                            if memory:
+                                meta = memory.get("_meta") or {}
+                                payload = {k: v for k, v in memory.items() if k != "_meta"}
+                                append(area, rid, payload, memory_id=f"runtime-{key}",
+                                       base_model=meta.get("base_model") or (deployment.base_model if deployment else "deterministic_rules"),
+                                       adapter_version=meta.get("adapter_version") or (deployment.adapter_version if deployment else "none"),
+                                       evidence_source=meta.get("evidence_source") or f"runtime_{kind}_refresh",
+                                       source_images=image_paths_by_id[rid],
+                                       generated_at=meta.get("generated_at"))
+                            refresh_events.append({"rps_id": rid, "layer": kind, "action": "refresh_attempt",
+                                                   "result": "written" if memory else "failed", "journal_reused": cached,
+                                                   "execution_key": key, "reason": outcome.get("error", "")})
+            finally:
+                self.targeted_refresher.release(kind)
             records, events = repository.load_progressive_context(area, ids) if ids else ({}, [])
 
         pending = [e for e in events if e["layer"] == "scene" and e["action"] == "refresh_scene"]
@@ -162,7 +173,7 @@ class EnvironmentPerceptionAgent:
             "scene_refresh": len(targets_by_layer["scene"]), "early_stopped": len(stop),
             "semantic_reused": sum(e["layer"] == "semantic" and e["action"] == "reuse" for e in events),
             "semantic_refresh": len(targets_by_layer["semantic"]), "manual_review": len(pending),
-            "execution_receipts_reused": journal_hits,
+            "execution_receipts_reused": journal_hits, "batch_size": batch_size,
         }
         out = path_output_environment_perception_agent()
         out.mkdir(parents=True, exist_ok=True)
@@ -170,3 +181,34 @@ class EnvironmentPerceptionAgent:
             json.dumps({"events": refresh_events + events, "summary": summary}, ensure_ascii=False, indent=2), encoding="utf-8")
         return {"workflow_status": "perception_completed", "retrieval_events": refresh_events + events,
                 "retrieval_summary": summary, "pending_scene_reviews": pending}
+
+
+    def _refresh(self, kind, area, rps_ids, context, rps_rows):
+        callback = self.scene_refresher if kind == "scene" else self.semantic_refresher
+        try:
+            if callback:
+                output = callback(area, rps_ids, context)
+            elif kind == "scene":
+                output = self.targeted_refresher.refresh_scene(area, rps_ids, context, rps_records=rps_rows)
+            else:
+                output = self.targeted_refresher.refresh_semantic(area, rps_ids, context)
+        except AgentBudgetExceeded:
+            raise
+        except Exception as exc:
+            if context["batch_size"] > 1:
+                raise
+            return {rid: {"error": f"{type(exc).__name__}: {exc}"} for rid in rps_ids}
+
+        results = {}
+        assess = assess_scene if kind == "scene" else assess_semantic
+        for rid in rps_ids:
+            memory = output.get(rid)
+            if not memory:
+                results[rid] = {"error": "refresh returned no memory"}
+                continue
+            assessment = assess(memory)
+            if assessment.state != "fresh":
+                results[rid] = {"error": "; ".join(assessment.reasons), "invalid_memory": memory}
+            else:
+                results[rid] = {"memory": memory}
+        return results

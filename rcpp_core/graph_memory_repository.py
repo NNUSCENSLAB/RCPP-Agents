@@ -26,6 +26,25 @@ def stable_id(prefix: str, *parts: Any) -> str:
     return f"{prefix}-{digest}"
 
 
+def decision_record_id(run_id: str, decision: Mapping[str, Any]) -> str:
+    if record_id := decision.get("decision_id"):
+        return str(record_id)
+    assessment = decision.get("assessment")
+    identity = decision if assessment is None else {
+        **decision, "assessment": {key: value for key, value in assessment.items() if key != "timestamp"}}
+    return stable_id("decision", run_id, str(decision["rps_id"]), identity)
+
+
+def assessment_fields(assessment, fields, trace):
+    values = {**assessment.get("rule_results", {}), "status": assessment.get("status")}
+    selected = {key: value for key in fields if (value := values.get(key)) is not None}
+    if not trace:
+        selected = {key: ({"status": value.get("status"),
+                           "reason": value.get("reason", value.get("reasoning"))}
+                          if isinstance(value, dict) else value) for key, value in selected.items()}
+    return {"fields": selected, "missing": [key for key in fields if key not in selected]}
+
+
 def _bool(value: Any) -> bool | None:
     if isinstance(value, bool):
         return value
@@ -323,6 +342,11 @@ class GraphMemoryRepository:
                 "RPS_id": rps_id,
                 "coordinates": [rps_meta.get(rps_id, {}).get("longitude"), rps_meta.get(rps_id, {}).get("latitude")],
                 "street_name": rps_meta.get(rps_id, {}).get("street_name", ""),
+                "street_view_images": list(rps_meta.get(rps_id, {}).get("source_images") or []),
+                "memory_versions": {
+                    kind: memory_id for kind, payload in (("scene", scene_payload), ("semantic", semantic_payload))
+                    if (memory_id := ((payload or {}).get("_meta") or {}).get("memory_id"))
+                },
                 "memory_node": {**({"scene_memory": scene_clean} if scene_payload else {}),
                                 **({"semantic_memory": {k:v for k,v in semantic_payload.items() if k != "_meta"}} if semantic_payload else {})},
             }
@@ -342,26 +366,35 @@ class GraphMemoryRepository:
         rows = []
         for decision in decisions:
             rid = str(decision["rps_id"])
-            did = str(decision.get("decision_id") or stable_id("decision", run_id, rid, decision))
+            assessment = decision.get("assessment")
+            did = decision_record_id(run_id, decision)
             rows.append({"decision_id": did, "run_id": run_id, "area": str(decision["area"]).lower(),
                          "rps_id": rid, "outcome": str(decision.get("outcome") or ""),
                          "reason": str(decision.get("reason") or ""),
+                         "assessment_json": _canonical(assessment) if assessment is not None else None,
+                         "memory_ids": list(decision.get("memory_ids") or []),
                          "rules": [str(x) for x in decision.get("rules", [])],
                          "fact_ids": [str(x) for x in decision.get("fact_ids", [])],
                          "fact_kinds": [str(x) for x in decision.get("fact_kinds", ["scene", "semantic"])]})
         if not rows:
             return
         with self._session() as session:
-            session.run("""
+            committed = session.run("""
             UNWIND $rows AS row
             MERGE (run:PlanningRun {run_id:row.run_id}) ON CREATE SET run.created_at=datetime()
+            WITH run,row
             MATCH (r:RPS {area_slug:row.area, rps_id:row.rps_id})
             MERGE (d:Decision {decision_id:row.decision_id})
-            SET d.outcome=row.outcome, d.reason=row.reason, d.created_at=datetime()
+            ON CREATE SET d.created_at=datetime(), d.assessment_json=row.assessment_json
+            SET d.outcome=row.outcome, d.reason=row.reason
             MERGE (d)-[:ABOUT]->(r) MERGE (d)-[:PRODUCED_IN]->(run)
-            WITH d,row UNWIND row.rules AS rule_name
-            MERGE (rule:PlanningRule {name:rule_name}) MERGE (d)-[:APPLIES_RULE]->(rule)
-            """, rows=rows).consume()
+            FOREACH (name IN row.rules |
+                MERGE (rule:PlanningRule {name:name}) MERGE (d)-[:APPLIES_RULE]->(rule))
+            RETURN d.decision_id AS decision_id
+            """, rows=rows).value("decision_id")
+            missing = {row["decision_id"] for row in rows if row["assessment_json"] is not None} - set(committed)
+            if missing:
+                raise ValueError("适宜性评价关联的车位不存在")
             session.run("""
             UNWIND $rows AS row MATCH (d:Decision {decision_id:row.decision_id})
             UNWIND row.fact_ids AS fact_id
@@ -373,9 +406,10 @@ class GraphMemoryRepository:
             WITH row WHERE size(row.fact_ids)=0
             MATCH (d:Decision {decision_id:row.decision_id})-[:ABOUT]->(r:RPS)
             MATCH (r)-[:HAS_SCENE_MEMORY|HAS_SEMANTIC_MEMORY]->(m)
-            WHERE m.is_current=true AND
-              ((m:SceneMemory AND 'scene' IN row.fact_kinds) OR
-               (m:SemanticMemory AND 'semantic' IN row.fact_kinds))
+            WHERE (size(row.memory_ids)>0 AND m.memory_id IN row.memory_ids)
+               OR (size(row.memory_ids)=0 AND row.assessment_json IS NULL AND m.is_current=true AND
+                   ((m:SceneMemory AND 'scene' IN row.fact_kinds) OR
+                    (m:SemanticMemory AND 'semantic' IN row.fact_kinds)))
             MATCH (m)-[:CONTAINS_FACT]->(f)
             MERGE (d)-[:SUPPORTED_BY]->(f)
             """, rows=rows).consume()
@@ -404,6 +438,71 @@ class GraphMemoryRepository:
               collect(DISTINCT properties(memory)) AS memories, collect(DISTINCT properties(source)) AS sources
             """, run_id=run_id, rps_id=rps_id)
             return [dict(row) for row in rows]
+
+    def load_bound_memories(self, area, evaluations, candidate_ids):
+        selected = set(candidate_ids)
+        bound = {str(row["rps_id"]): row["memory_versions"] for row in evaluations
+                 if str(row["rps_id"]) in selected}
+        if selected != bound.keys():
+            raise ValueError("规划候选缺少本轮评价绑定的记忆版本")
+        expected = {(rid, kind, mid) for rid, versions in bound.items() for kind, mid in versions.items()}
+        result = {rid: {"memory_node": {}} for rid in selected}
+        if expected:
+            with self._session() as session:
+                rows = session.run("""
+                    UNWIND $refs AS ref
+                    MATCH (r:RPS {area_slug:$area,rps_id:ref.rps_id})-[:HAS_SCENE_MEMORY|HAS_SEMANTIC_MEMORY]->(m)
+                    WHERE m.memory_id=ref.memory_id
+                    RETURN ref.rps_id AS rps_id, ref.kind AS kind, m.memory_id AS memory_id,
+                           m.payload_json AS payload
+                    """, area=area, refs=[{"rps_id": rid, "kind": kind, "memory_id": mid}
+                                           for rid, kind, mid in sorted(expected)])
+                for row in rows:
+                    key = (row["rps_id"], row["kind"], row["memory_id"])
+                    if key in expected:
+                        expected.remove(key)
+                        result[key[0]]["memory_node"][f"{key[1]}_memory"] = json.loads(row["payload"])
+        if expected:
+            raise ValueError("规划候选缺少本轮评价绑定的记忆版本")
+        return result
+
+    def read_planning_evidence(self, area, run_id, rps_id, branch, fields, *, trace=False, decision_id=None):
+        with self._session() as session:
+            rows = list(session.run("""
+                MATCH (:PlanningRun {run_id:$run_id})<-[:PRODUCED_IN]-(d:Decision)
+                      -[:ABOUT]->(:RPS {area_slug:$area,rps_id:$rps_id})
+                WHERE d.assessment_json IS NOT NULL AND ($decision_id IS NULL OR d.decision_id=$decision_id)
+                RETURN d.decision_id AS decision_id, d.assessment_json AS assessment
+                ORDER BY decision_id LIMIT 2
+                """, area=area, run_id=run_id, rps_id=rps_id, decision_id=decision_id))
+            if len(rows) != 1:
+                return {"rps_id": rps_id, "status": "ambiguous" if rows else "missing",
+                        "decision_ids": [row["decision_id"] for row in rows]}
+            row = rows[0]
+            assessment = json.loads(row["assessment"])
+            reference = {"rps_id": rps_id, "decision_id": row["decision_id"], "branch": branch,
+                         "rule_version": assessment.get("rule_version")}
+            if branch == "suitability":
+                return {**reference, **assessment_fields(assessment, fields, trace)}
+            version = assessment.get("memory_versions", {}).get(branch)
+            facts = list(session.run("""
+                MATCH (:RPS {area_slug:$area,rps_id:$rps_id})-[:HAS_SCENE_MEMORY|HAS_SEMANTIC_MEMORY]->
+                      (m {memory_id:$version})-[:CONTAINS_FACT]->(f)
+                WHERE f.field IN $fields
+                OPTIONAL MATCH (m)-[:DERIVED_FROM]->(source:SourceImage) WHERE $trace
+                RETURN f.field AS field, f.value_json AS value, f.unit AS unit, f.fact_id AS fact_id,
+                       f.evidence_source AS source, CASE WHEN $trace THEN f.raw_text END AS raw_text,
+                       collect(DISTINCT source.path) AS sources ORDER BY field
+                """, area=area, rps_id=rps_id, version=version, fields=fields, trace=trace)) if version else []
+        output = []
+        for fact in facts:
+            value = {**dict(fact), "value": json.loads(fact["value"])}
+            if not trace:
+                del value["raw_text"], value["sources"]
+            output.append(value)
+        found = {value["field"] for value in output}
+        return {**reference, "memory_id": version, "fields": output,
+                "missing": [key for key in fields if key not in found]}
 
     def get_area_counts(self, area: str) -> dict[str, int]:
         with self._session() as session:

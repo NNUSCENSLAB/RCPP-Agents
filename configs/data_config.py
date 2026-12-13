@@ -40,7 +40,7 @@ REVIEW_SCORE_THRESHOLD_DEFAULT = 0.6
 
 # Path segments relative to workspace root
 REL_SPATIALITE_DB = Path("data") / "rcpp_spatial.sqlite"
-REL_CHECKPOINT_DB = Path("data") / "langgraph_checkpoints.sqlite"
+REL_CHECKPOINT_DB = Path("data") / "rcpp_agents_runs.sqlite"
 REL_POI_SUBDIR = Path("data") / "POI"
 REL_DEFAULT_DISTRICT_DATA = Path("data") / "China_jiangsu_nanjing_gulou"
 REL_EXISTING_RCP_SHP = Path("data") / "gulou_existing_rcp" / "gulou_existing_rcp.shp"

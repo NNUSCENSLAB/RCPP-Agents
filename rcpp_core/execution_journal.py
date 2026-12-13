@@ -82,19 +82,32 @@ class ExecutionJournal:
 
     def execute(self, operation: str, inputs: Mapping[str, Any],
                 compute: Callable[[], Any]) -> tuple[Any, bool, str]:
-        input_hash = fingerprint(inputs)
-        key = fingerprint({"operation": operation, "input_hash": input_hash})
+        return self.execute_many({0: (operation, inputs)}, lambda _: {0: compute()})[0]
+
+    def execute_many(self, jobs, compute):
+        """Load individual receipts, compute misses together, and commit before graph writes."""
+        results = {}
+        pending = {}
         with exclusive_file(self.path.with_suffix(".lock")):
             with closing(sqlite3.connect(self.path)) as conn, conn:
-                row = conn.execute("SELECT status,result_json FROM receipts WHERE key=?", (key,)).fetchone()
-                if row and row[0] == "completed":
-                    return json.loads(row[1]), True, key
-                conn.execute("""INSERT INTO receipts(key,operation,input_hash,status)
-                    VALUES(?,?,?,'running') ON CONFLICT(key) DO UPDATE SET status='running',
-                    updated_at=CURRENT_TIMESTAMP""", (key, operation, input_hash))
-            result = compute()
-            encoded = json.dumps(result, ensure_ascii=False, allow_nan=False)
-            with closing(sqlite3.connect(self.path)) as conn, conn:
-                conn.execute("""UPDATE receipts SET status='completed',result_json=?,
-                    updated_at=CURRENT_TIMESTAMP WHERE key=?""", (encoded, key))
-            return result, False, key
+                for item, (operation, inputs) in jobs.items():
+                    input_hash = fingerprint(inputs)
+                    key = fingerprint({"operation": operation, "input_hash": input_hash})
+                    row = conn.execute("SELECT status,result_json FROM receipts WHERE key=?", (key,)).fetchone()
+                    if row and row[0] == "completed":
+                        results[item] = (json.loads(row[1]), True, key)
+                        continue
+                    pending[item] = key
+                    conn.execute("""INSERT INTO receipts(key,operation,input_hash,status)
+                        VALUES(?,?,?,'running') ON CONFLICT(key) DO UPDATE SET status='running',
+                        updated_at=CURRENT_TIMESTAMP""", (key, operation, input_hash))
+            if pending:
+                computed = compute(list(pending))
+                with closing(sqlite3.connect(self.path)) as conn, conn:
+                    for item, key in pending.items():
+                        result = computed[item]
+                        encoded = json.dumps(result, ensure_ascii=False, allow_nan=False)
+                        conn.execute("""UPDATE receipts SET status='completed',result_json=?,
+                            updated_at=CURRENT_TIMESTAMP WHERE key=?""", (encoded, key))
+                        results[item] = (result, False, key)
+        return results

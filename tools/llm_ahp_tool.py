@@ -1,15 +1,5 @@
 # -*- coding: utf-8 -*-
-"""
-LLM-AHP LangGraph subgraph shared by the Multi-Scenario Evaluation Agent and the
-Phased Decision-Making Agent.
-
-The subgraph takes a ``kind`` field ("scenario" or "phase") to dispatch between
-two weighting modes:
-
-* ``kind="scenario"``: derive scenario-level MCDA weights from a scenario slug.
-* ``kind="phase"``: derive phase-specific criterion weights from the active
-  scenario, scenario-level weights, time horizon, and deployment phase.
-"""
+"""多情景与分阶段 Agent 共用的 LLM-AHP 权重计算工具。"""
 from __future__ import annotations
 
 import logging
@@ -17,7 +7,6 @@ import os
 from typing import Any, Dict, List, Literal, Optional, TypedDict, Union, cast
 
 from langchain_core.messages import HumanMessage, SystemMessage
-from langgraph.graph import END, START, StateGraph
 
 from configs.config import (
     LLM_AHP_MAX_RETRIES,
@@ -297,12 +286,11 @@ def _invoke_llm_node(state: LLMAHPState) -> Dict[str, Any]:
     try:
         prompt = _build_prompt(state)
         llm = build_chat_openai()
-        resp = llm.invoke(
-            [
-                SystemMessage(content=_SYSTEM_MESSAGE),
-                HumanMessage(content=prompt),
-            ]
-        )
+        from rcpp_core.task_usage import model_call
+        with model_call("llm_ahp") as usage:
+            resp = llm.invoke([SystemMessage(content=_SYSTEM_MESSAGE), HumanMessage(content=prompt)])
+            metadata = getattr(resp, "usage_metadata", None) or {}
+            usage.update(input_tokens=metadata.get("input_tokens"), output_tokens=metadata.get("output_tokens"))
         content = _stringify_message_content(resp.content)
         data = parse_json_response(content)
         matrix = data.get("pairwise_matrix")
@@ -407,46 +395,12 @@ def _finalize_node(state: LLMAHPState) -> Dict[str, Any]:
     }
 
 
-def build_llm_ahp_subgraph():
-    """
-    Compile and return the LLM-AHP subgraph.
-    """
-    graph = StateGraph(LLMAHPState)
-    graph.add_node("invoke_llm", _invoke_llm_node)
-    graph.add_node("solve_ahp", _solve_ahp_node)
-    graph.add_node("finalize", _finalize_node)
-
-    graph.add_edge(START, "invoke_llm")
-    graph.add_edge("invoke_llm", "solve_ahp")
-    graph.add_conditional_edges(
-        "solve_ahp",
-        _retry_or_finish,
-        {"retry": "invoke_llm", "finish": "finalize"},
-    )
-    graph.add_edge("finalize", END)
-
-    return graph.compile()
-
-
 @register_tool
 class LLMAHPTool(BaseTool):
-    """
-    Unified LLM-AHP weighting tool backed by a LangGraph subgraph.
-
-    Dispatches between scenario-level and phase-specific weighting via the
-    ``kind`` argument. Output schema:
-    ``{"weights": {...}, "pairwise_matrix": ..., "consistency_ratio": ..., "reasoning": "..."}``.
-    """
+    """在固定重试预算内生成判断矩阵并进行一致性校验。"""
 
     name = "llm_ahp"
     category = ToolCategory.DECISION_WEIGHTS
-
-    def __init__(self) -> None:
-        self._subgraph = build_llm_ahp_subgraph()
-
-    @property
-    def subgraph(self):
-        return self._subgraph
 
     def run(
         self,
@@ -493,7 +447,11 @@ class LLMAHPTool(BaseTool):
         if phase is not None:
             initial["phase"] = phase
 
-        final_state = self._subgraph.invoke(initial)
+        final_state = dict(initial)
+        while _retry_or_finish(final_state) == "retry":
+            final_state.update(_invoke_llm_node(final_state))
+            final_state.update(_solve_ahp_node(final_state))
+        final_state.update(_finalize_node(final_state))
         out = {
             "weights": final_state.get("weights"),
             "pairwise_matrix": final_state.get("pairwise_matrix"),
@@ -509,5 +467,4 @@ __all__ = [
     "LLMAHPKind",
     "LLMAHPState",
     "LLMAHPTool",
-    "build_llm_ahp_subgraph",
 ]

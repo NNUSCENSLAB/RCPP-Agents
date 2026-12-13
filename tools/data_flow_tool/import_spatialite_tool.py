@@ -117,21 +117,23 @@ def _write_spatialite_layer(
     layer: str,
     *,
     mode: Literal["w", "a"],
+    engine: Literal["pyogrio", "fiona"] = "pyogrio",
 ) -> None:
     print(
-        f"+ geopandas to_file SQLite (SpatiaLite, {_GEO_IO_ENGINE}) "
+        f"+ geopandas to_file SQLite (SpatiaLite, {engine}) "
         f"layer={layer!r} mode={mode} -> {db_path}"
     )
-    # pyogrio：追加图层稳定；Fiona 对 SpatiaLite mode='a' 易出现 NULL pointer。
-    # 勿传 crs=：GeoPandas 对 pyogrio 传 crs 会报错，CRS 以 gdf.crs 为准。
+    options = {"LAUNDER": "NO"} if engine == "fiona" else {}
     gdf.to_file(
         db_path,
         driver="SQLite",
         layer=layer,
-        mode=mode,
+        # Fiona 用写入模式新建指定图层，保留数据库已有的其他图层。
+        mode="w" if engine == "fiona" else mode,
         spatialite=True,
         encoding="utf-8",
-        engine=_GEO_IO_ENGINE,
+        engine=engine,
+        **options,
     )
 
 
@@ -150,8 +152,12 @@ def merge_poi_csvs(poi_dir: Path, out_csv: Path) -> int:
 
     frames: list[pd.DataFrame] = []
     for csv_path in sorted(poi_dir.rglob("*.csv")):
-        stem = csv_path.stem
-        key_part = stem.rsplit("_", 1)[-1].lower() if "_" in stem else stem.lower()
+        stem = csv_path.stem.lower()
+        key_part = next(
+            (key for key in sorted(POI_FILENAME_MAPPING, key=len, reverse=True)
+             if stem == key or stem.endswith("_" + key)),
+            stem.rsplit("_", 1)[-1],
+        )
         category = POI_FILENAME_MAPPING.get(key_part, key_part)
         df = pd.read_csv(csv_path, encoding="utf-8", on_bad_lines="skip")
         if "lng" not in df.columns or "lat" not in df.columns:
@@ -181,6 +187,7 @@ def import_all(
     od_subdir: str = "OD",
     bsv_subdir: str = "BSV",
     roads_shp: str | Path | None = None,
+    write_engine: Literal["pyogrio", "fiona"] = "pyogrio",
 ) -> None:
     base = base.resolve()
     db_path = db_path.resolve()
@@ -223,16 +230,16 @@ def import_all(
         db_path.unlink()
 
     rps_gdf = _concat_shapefiles(rps_shapes)
-    _write_spatialite_layer(rps_gdf, db_path, "rps", mode="w")
+    _write_spatialite_layer(rps_gdf, db_path, "rps", mode="w", engine=write_engine)
 
     od_region_gdf = _concat_shapefiles(region_shps)
-    _write_spatialite_layer(od_region_gdf, db_path, "od_region", mode="a")
+    _write_spatialite_layer(od_region_gdf, db_path, "od_region", mode="a", engine=write_engine)
 
     od_flow_gdf = _concat_shapefiles(flow_shps)
-    _write_spatialite_layer(od_flow_gdf, db_path, "od_flow", mode="a")
+    _write_spatialite_layer(od_flow_gdf, db_path, "od_flow", mode="a", engine=write_engine)
 
     roads_gdf = _concat_shapefiles(road_shps)
-    _write_spatialite_layer(roads_gdf, db_path, "roads", mode="a")
+    _write_spatialite_layer(roads_gdf, db_path, "roads", mode="a", engine=write_engine)
 
     poi_df = pd.read_csv(poi_merged, encoding="utf-8")
     poi_gdf = gpd.GeoDataFrame(
@@ -241,7 +248,7 @@ def import_all(
         crs="EPSG:4326",
     )
     poi_gdf["geometry"] = poi_gdf.geometry.map(_promote_to_multi)
-    _write_spatialite_layer(poi_gdf, db_path, "poi", mode="a")
+    _write_spatialite_layer(poi_gdf, db_path, "poi", mode="a", engine=write_engine)
 
     n_bsv = populate_bsv_image_table(db_path, bsv_rows)
     print(f"Inserted {n_bsv} row(s) into bsv_image")

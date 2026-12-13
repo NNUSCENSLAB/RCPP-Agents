@@ -26,8 +26,11 @@ class IntersectionExtractor:
         self,
         road_network_path: Optional[str] = None,
         coordinate_tolerance: float = 0.00001,
+        *,
+        roads: Optional[gpd.GeoDataFrame] = None,
     ) -> None:
         self.road_network_path = road_network_path
+        self.roads = roads
         self.coordinate_tolerance = coordinate_tolerance
         self._intersections_cache: Optional[List[Point]] = None
         self._projected_intersections_cache: Optional[List[Point]] = None
@@ -44,7 +47,7 @@ class IntersectionExtractor:
         if self._intersections_cache is not None and self._cached_road_path == path:
             return self._intersections_cache
         logger.info("Starting to extract intersections from road network: %s", path)
-        road_gdf = gpd.read_file(path)
+        road_gdf = self.roads if self.roads is not None else gpd.read_file(path)
         endpoints: List[Point] = []
         for _, row in road_gdf.iterrows():
             geom = row.geometry
@@ -163,7 +166,7 @@ def evaluate(
         road_network_path = context.get("road_network_path") or context.get("road_network_shp")
     if road_network_path:
         try:
-            ext = IntersectionExtractor(road_network_path=road_network_path)
+            ext = context.get("intersection_extractor") or IntersectionExtractor(road_network_path=road_network_path)
             rps_point = Point(coordinates[0], coordinates[1])
             traffic_distance = ext.calculate_distance_to_nearest_intersection(
                 rps_point, road_network_path

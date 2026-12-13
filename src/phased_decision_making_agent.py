@@ -5,7 +5,6 @@ selects quotas, and outputs a phased RCP deployment strategy.
 
 import json
 import logging
-import math
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Sequence, Tuple, Union, cast
 from dataclasses import dataclass, field
@@ -21,10 +20,9 @@ from tools.multi_scenario_evaluation_tool import (
     evaluate_traffic,
     split_scene_semantic_from_rps_record,
 )
-from configs.config import PLANNING_PHASE, PlanningPhase, SCENARIO_RPS_PLANNING_RATIO
+from configs.config import PLANNING_PHASE, PlanningPhase
 from tools.llm_ahp_tool import LLMAHPTool
-from tools.phased_decision_making_tool import PhasedAllocationTool
-from suitability_assessment_agent import guess_rps_id_column
+from src.suitability_assessment_agent import guess_rps_id_column
 
 logger = logging.getLogger(__name__)
 
@@ -240,11 +238,8 @@ class PhasedDecisionMakingAgent:
         )
 
         n_pool = len(scored_results)
-        ratio = float(SCENARIO_RPS_PLANNING_RATIO.get(scenario, 1.0))
-        ratio = max(0.0, min(1.0, ratio))
-        cap_by_scenario = 0
-        if n_pool > 0:
-            cap_by_scenario = min(n_pool, math.ceil(n_pool * ratio))
+        ratio = 1.0
+        cap_by_scenario = n_pool
         effective_quota = min(total_budget_or_quota, cap_by_scenario)
 
         selected_candidates = scored_results[:effective_quota]
@@ -305,19 +300,13 @@ class PhasedDecisionMakingAgent:
         ]
 
         n0 = len(suitable_rps)
-        ratio = float(SCENARIO_RPS_PLANNING_RATIO.get(scenario, 1.0))
-        ratio = max(0.0, min(1.0, ratio))
-        cap_by_scenario = min(n0, math.ceil(n0 * ratio)) if n0 > 0 else 0
-        total_cap = min(total_budget_or_quota, cap_by_scenario)
-
-        alloc_tool = PhasedAllocationTool()
-        alloc_result = alloc_tool.decide_allocation(scenario, total_cap)
-        ac = alloc_result.get("allocation_counts") or {}
-        quotas = [
-            int(ac.get("phase1", 0)),
-            int(ac.get("phase2", 0)),
-            int(ac.get("phase3", 0)),
-        ]
+        from rcpp_core.planning_metrics import common_quotas
+        quotas = list(common_quotas(n0))
+        total_cap = sum(quotas)
+        cap_by_scenario = total_cap
+        ratio = 0.5
+        alloc_result = {"allocation_counts": dict(zip(("phase1", "phase2", "phase3"), quotas)),
+                        "allocation_ratios": [0.25, 0.5, 0.25], "source": "frozen_common_quota"}
         allocated: set[str] = set()
         merged_by_rps: Dict[str, Dict[str, Any]] = {}
         phase_round: List[Dict[str, Any]] = []
@@ -414,6 +403,8 @@ class PhasedDecisionMakingAgent:
             "scored_candidates_review": instr_review,
             "scored_candidates_memory": list(merged_by_rps.values()),
             "mcda_weights": last_weights,
+            "phase_initial_weights": {p["phase_tag"]: dict(p["mcda_weights"]) for p in phase_round},
+            "phase_final_weights": {p["phase_tag"]: dict(p["mcda_weights"]) for p in phase_round},
             "phase_round": phase_round,
         }
 

@@ -10,7 +10,7 @@ from typing import Dict, Optional
 from configs.data_config import DEFAULT_WORKSPACE
 
 
-PROJECT_NAME = "RCPP-Agent"
+PROJECT_NAME = "RCPP-Agents"
 VERSION = "1.1.0"
 
 ENV_DEEPSEEK_API_KEY = "DEEPSEEK_API_KEY"
