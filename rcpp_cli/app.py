@@ -13,7 +13,8 @@ import uuid
 from typing import Any, Sequence
 
 from configs.config import get_provider_api_key
-from configs.data_config import DEFAULT_WORKSPACE
+from configs.data_config import DEFAULT_WORKSPACE, resolve_area
+from rcpp_core.periods import horizon
 from rcpp_core.model_registry import MODEL_REGISTRY
 from rcpp_core.provider_registry import general_reasoning_deployment
 from rcpp_core.routing import MemoryAwareRouter, RoutingContext
@@ -29,7 +30,7 @@ def _json_dump(value: Any) -> None:
 def _run_dir(run_id: str) -> Path:
     # RUN_ROOT remains patchable for tests and callers.
     run_directory(run_id)  # validate the identifier before joining paths
-    return RUN_ROOT / run_id
+    return Path(os.environ.get("RCPP_RUN_ROOT", RUN_ROOT)) / run_id
 
 
 def _write_json(path: Path, value: Any) -> None:
@@ -72,19 +73,20 @@ def command_doctor(_: argparse.Namespace) -> int:
 
 
 def _structured_instruction(args: argparse.Namespace) -> dict[str, Any]:
+    parsed = {}
     if args.instruction:
         from src.task_orchestration_agent import TaskOrchestrationAgent
-
-        return TaskOrchestrationAgent().parse_natural_language_to_global_instruction(
-            args.instruction, workspace_dir=args.workspace
-        )
-    if not args.area:
-        raise ValueError("--area is required unless --instruction is provided")
+        parsed = TaskOrchestrationAgent().parse_natural_language_to_global_instruction(
+            args.instruction, workspace_dir=args.workspace)
+    if args.start_year is None and args.end_year is None and parsed.get("time_horizon"):
+        period = horizon(*parsed["time_horizon"])
+    else:
+        period = horizon(args.start_year, args.end_year)
     return {
-        "area": args.area,
-        "scenario": args.scenario,
-        "time_horizon": [args.start_year, args.end_year],
-        "year": args.start_year,
+        "area": resolve_area(args.area or parsed.get("area"), args.workspace),
+        "scenario": args.scenario or parsed.get("scenario") or "balance_oriented",
+        "time_horizon": period,
+        "year": period[0],
         "workspace_dir": args.workspace,
     }
 
@@ -97,6 +99,9 @@ def command_plan_run(args: argparse.Namespace) -> int:
     os.environ["RCPP_SHADOW_ENABLED"] = "true" if args.shadow else "false"
     instruction = _structured_instruction(args)
     instruction["run_id"] = run_id
+    from rcpp_core.runtime_events import emit
+    emit("task.bound", area=instruction["area"], period=instruction["time_horizon"],
+         scenario="all" if args.all_scenarios else instruction["scenario"])
     if getattr(args, "substation_distances", None):
         path = Path(args.substation_distances).expanduser().resolve()
         if not path.is_file():
@@ -208,6 +213,7 @@ def command_plan_run(args: argparse.Namespace) -> int:
         with RCPPAgents(max_iterations=args.max_iterations, **runtime_options) as runtime:
             result = _run_planning_runtime(runtime, instruction, run_id)
         _save_plan_result(run_id, manifest, result)
+        args.run_status = manifest["status"]
         _json_dump(result)
         return 0
     except Exception as exc:
@@ -264,10 +270,15 @@ def _resume_plan(args: argparse.Namespace, review_response: dict[str, Any] | Non
         from rcpp_core.runtime import RCPPAgents
         maximum = args.max_iterations if args.max_iterations is not None else manifest.get("max_iterations")
         instruction = manifest.get("instruction", {})
+        if instruction.get("area") and instruction.get("time_horizon"):
+            from rcpp_core.runtime_events import emit
+            emit("task.bound", area=instruction["area"], period=instruction["time_horizon"],
+                 scenario=instruction.get("scenario"))
         runtime_options = {"memory_namespace": args.run_id} if instruction.get("comparison_pair_id") else {}
         with RCPPAgents(max_iterations=maximum, **runtime_options) as runtime:
             result = _run_planning_runtime(runtime, instruction, args.run_id, resume=True, review_response=review_response)
         _save_plan_result(args.run_id, manifest, result)
+        args.run_status = manifest["status"]
         _json_dump(result)
         return 0
     except Exception as exc:
@@ -311,7 +322,7 @@ def command_plan_status(args: argparse.Namespace) -> int:
 def command_plan_watch(args: argparse.Namespace) -> int:
     from rcpp_cli.progress import watch
 
-    return watch(RUN_ROOT, args.run_id, args.batch_dir, args.interval, args.format, args.once)
+    return watch(Path(os.getenv("RCPP_RUN_ROOT", RUN_ROOT)), args.run_id, args.batch_dir, args.interval, args.format, args.once)
 
 
 def command_router_explain(args: argparse.Namespace) -> int:
@@ -448,7 +459,7 @@ def command_data_import(args: argparse.Namespace) -> int:
         from rcpp_core.postgis_memory import PostGISMemoryRepository
         repository = PostGISMemoryRepository()
         repository.ensure_schema()
-        layers = import_district(args.area, default_district_import_base())
+        layers = import_district(args.area, default_district_import_base(args.area))
         _json_dump({**layers, "registered_sites": register_sites(args.area, repository)})
         return 0
     from tools.data_flow_tool.import_spatialite_tool import main as import_main
@@ -521,8 +532,11 @@ def command_agents_trace(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="rcpp", description="RCPP-Agents command line runtime")
+    parser = argparse.ArgumentParser(prog="rcpp", description="Run rcpp to open the RCPP-Agents split window.")
     sub = parser.add_subparsers(dest="group", required=True)
+    replay = sub.add_parser("replay", help="Replay local planning events")
+    replay.add_argument("run_id")
+    replay.add_argument("--speed", type=float, default=1.0)
     doctor = sub.add_parser("doctor", help="check runtime, model and provider readiness")
     doctor.set_defaults(func=command_doctor)
 
@@ -579,10 +593,10 @@ def build_parser() -> argparse.ArgumentParser:
     plan = sub.add_parser("plan")
     plan_sub = plan.add_subparsers(dest="command", required=True)
     run = plan_sub.add_parser("run")
-    run.add_argument("--area")
-    run.add_argument("--scenario", choices=("efficiency_oriented", "equity_oriented", "balance_oriented"), default="balance_oriented")
-    run.add_argument("--start-year", type=int, default=2025)
-    run.add_argument("--end-year", type=int, default=2030)
+    run.add_argument("--area", help="Study area, detected from the workspace by default")
+    run.add_argument("--scenario", choices=("efficiency_oriented", "equity_oriented", "balance_oriented"), default=None)
+    run.add_argument("--start-year", type=int, help="Defaults to the current year")
+    run.add_argument("--end-year", type=int, help="Defaults to six years including the start year")
     run.add_argument("--workspace", default=str(DEFAULT_WORKSPACE))
     run.add_argument("--instruction", help="optional natural-language path; requires configured provider")
     run.add_argument("--weight-source", choices=("cached", "expert", "llm"), default="cached")
@@ -666,6 +680,7 @@ def build_parser() -> argparse.ArgumentParser:
     prepare.add_argument("--output", required=True)
     prepare.set_defaults(func=command_planning_experiment)
     experiment_run = planning_sub.add_parser("run", help="空间留出策略实验；相同配置自动续跑")
+    experiment_run.add_argument("--run-id")
     experiment_run.add_argument("--context", required=True)
     experiment_run.add_argument("--output", required=True)
     experiment_run.add_argument("--od-regions", type=Path, help="给已有快照补充 P0 评分几何时使用")
@@ -745,10 +760,47 @@ def command_planning_experiment(args):
     return 0
 
 
+def observed_run(args):
+    from rcpp_core.runtime_events import recording, emit
+
+    args.run_id = args.run_id or uuid.uuid4().hex
+    folder = _run_dir(args.run_id)
+    resume = args.func in (command_plan_resume, command_plan_review)
+    if not resume and any((folder / name).exists() for name in ("manifest.json", "events.sqlite")):
+        raise ValueError("任务标识已存在，请使用 plan resume 或指定新标识")
+    if resume and not (folder / "manifest.json").exists():
+        raise ValueError(f"Unknown run_id: {args.run_id}")
+    print(f"run_id={args.run_id}", file=sys.stderr, flush=True)
+    with recording(folder):
+        emit("run.started", run_id=args.run_id, mode=args.group, resume=resume)
+        try:
+            code = int(args.func(args))
+        except BaseException as exc:
+            emit("run.ended", status="interrupted" if isinstance(exc, KeyboardInterrupt) else "failed",
+                 error=type(exc).__name__)
+            raise
+        status = "failed" if code else "completed"
+        emit("run.ended", status=getattr(args, "run_status", status))
+        return code
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
-    args = build_parser().parse_args(argv)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    args = build_parser().parse_args(argv) if argv else None
     try:
+        replay = args is None or args.group == "replay"
+        run = not replay and (args.func == command_plan_run or (
+            args.func == command_planning_experiment and args.action == "run"))
+        watch = not replay and args.func == command_plan_watch and (
+            args.run_id and not args.batch_dir and not args.once and args.format == "text"
+            and (_run_dir(args.run_id) / "events.sqlite").is_file())
+        # 后台任务及批处理的标准输出重定向到日志，不再打开交互窗口。
+        if replay or ((run or watch) and sys.stdout.isatty()):
+            from rcpp_cli.tui.app import launch
+            return launch(argv, args, Path(os.getenv("RCPP_RUN_ROOT", RUN_ROOT)))
+        if run or args.func in (command_plan_resume, command_plan_review):
+            return observed_run(args)
         return int(args.func(args))
     except (ValueError, FileNotFoundError, json.JSONDecodeError) as exc:
         print(str(exc), file=sys.stderr)

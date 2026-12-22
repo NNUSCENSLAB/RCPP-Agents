@@ -1,17 +1,45 @@
-# RCPP-Agents
+<h1 align="center">
+  RCPP-Agents<br>
+  <sup><sub>A multi-agent CLI for long-horizon planning.</sub></sup>
+</h1>
 
-RCPP-Agents is a multi-agent framework for phased urban roadside charging planning. It turns street-view imagery and spatial data into site assessments and deployment plans for different policy priorities.
+**RCPP-Agents (Roadside Charging Piles Planning Agents)** is a **multi-agent framework for long-horizon planning** of urban roadside charging infrastructure.
+
+![RCPP-Agents CLI replay of a synthetic three-phase planning task using archived site observations](docs/assets/rcpp-agents-cli.png)
 
 ## ✨ Highlights
 
-- **🔄 Self-Evolving Planning Strategies.** Agents use evaluation feedback to propose strategy updates. Validated updates can guide future phased planning tasks.
-- **🧠 Progressive long-term memory.** Agents retrieve relevant site observations, urban context, and assessment evidence as each decision requires.
-- **📋 Traceable site assessment.** Each suitability decision links to the rules and evidence behind it.
-- **🤝 Coordinated multi-agent planning.** Specialized agents carry the workflow from perception to review, with structured handoffs and resumable execution.
+<table>
+<tr>
+<td width="55%" valign="middle">
+  <h3>🤝 Long-Horizon Multi-Agent Planning</h3>
+  <p>Give six specialized agents a complex planning task. They break it down, coordinate decisions across phases, and revise plans based on review feedback.</p>
+</td>
+<td width="45%" valign="middle">
+  <a href="docs/assets/demos/phased-planning.webp"><img src="docs/assets/demos/phased-planning.webp" alt="Six agents work through a simulated three-phase plan as the map updates." width="100%"></a>
+</td>
+</tr>
+<tr>
+<td width="55%" valign="middle">
+  <h3>🔄 Self-Evolving Planning Strategies</h3>
+  <p>Agents learn from previous attempts, experiment with new planning strategies, and keep the ones that perform better on unseen tasks.</p>
+</td>
+<td width="45%" valign="middle">
+  <a href="docs/assets/demos/policy-search.webp"><img src="docs/assets/demos/policy-search.webp" alt="Agents compare strategies on new tasks and apply the best-performing strategy to a simulated plan." width="100%"></a>
+</td>
+</tr>
+<tr>
+<td width="55%" valign="middle">
+  <h3>🧠 Progressive Retrieval from Long-Term Memory</h3>
+  <p>Agents share Scene–Semantic Memory across tasks. They check Scene Memory first and retrieve Semantic Memory only when needed, keeping unnecessary context out of the reasoning process.</p>
+</td>
+<td width="45%" valign="middle">
+  <a href="docs/assets/demos/site-memory.webp"><img src="docs/assets/demos/site-memory.webp" alt="Agents retrieve a saved observation from Scene Memory before looking up related facts in Semantic Memory." width="100%"></a>
+</td>
+</tr>
+</table>
 
 ## Overview
-
-Six agents coordinate task orchestration, environmental perception, suitability assessment, scenario evaluation, phased decision-making, and review.
 
 ![RCPP-Agents architecture with six agents, phased deployment, and review feedback](docs/figures/rcpp-agents-architecture.png)
 
@@ -20,7 +48,7 @@ Six agents coordinate task orchestration, environmental perception, suitability 
 
 ## Prerequisites
 
-- Python **3.10+**
+- Python **3.10+** with Tk and a graphical desktop
 - SpatiaLite
 - PostgreSQL with the PostGIS extension
 - Fine-tuned LLM and MLLM
@@ -43,101 +71,48 @@ pip install -e ".[planning,postgis]"
 ```
 
 Create `configs/.env` for secrets and overrides. Set `RCPP_POSTGIS_DSN` or
-`RCPP_POSTGIS_DSN_FILE` to connect to the spatial and memory database.
+`RCPP_POSTGIS_DSN_FILE` to connect to PostgreSQL with PostGIS. Live planning uses this
+database for spatial layers, site memory and decision evidence. Replay reads the saved events offline.
 
-## CLI usage
+## CLI Usage
 
-`rcpp` is the only supported executable entrypoint. Start with a readiness check:
-
-```bash
-rcpp doctor
-```
-
-Import study-area data and run a structured plan without a cloud language-model API:
+For a new dataset, place the files in `data/<area>/` and import them once.
+Replace `<area>` with your area identifier.
 
 ```bash
-rcpp data import --area <district_slug>
-rcpp plan run --area <district_slug> --scenario balance_oriented \
-  --start-year 2025 --end-year 2030 --weight-source cached
+rcpp data import --area <area>
+rcpp
 ```
 
-Inspect or resume a run:
+In the split window, type `/run` to start planning. Follow the agents on the left
+and inspect the map (`M`), strategy changes (`P`), or review (`R`) on the right.
+Press `Esc` to use shortcuts or type `/help` for commands.
 
 ```bash
-rcpp plan status <run-id>
-rcpp plan resume <run-id>
-rcpp plan reviews <run-id>
-rcpp plan review <run-id> --file review.json
-rcpp agents trace <run-id>
-rcpp router explain <run-id>
-rcpp router stats
+rcpp plan watch <run-id>     # Reconnect to a running plan
+rcpp replay <run-id>         # Replay saved events offline
 ```
-
-Inspect the evidence for a site or trace its use in a run:
-
-```bash
-rcpp memory inspect --area <district_slug> --rps <site_id>
-rcpp memory history --area <district_slug> --rps <site_id> --kind scene
-rcpp memory trace --run-id <run-id> --rps <site_id>
-```
-
-Run `rcpp --help` for additional commands and options.
-
-`--instruction "..."` is an optional CLI path that invokes the configured
-`general_reasoning` provider. Structured arguments are preferred for reproducibility.
-The former standalone Python script entrypoint has been removed; use `rcpp` for all
-runtime operations.
 
 ## Project Structure
 
-```
-RCPP-Agents/
-├── configs/
-│   ├── config.py               # Multi-agent configurations
-│   └── data_config.py          # Data configurations
-├── rcpp_core/
-│   ├── prompts.py              # Prompt templates for agents
-│   ├── model_registry.py       # Versioned model pool and selection policy
-│   ├── semantic_rules.py       # Deterministic semantic labels and evidence
-│   ├── memory_schema.py        # Validation and memory metadata
-│   ├── memory_lifecycle.py     # Active, expired, conflicted, and superseded states
-│   ├── postgis_memory.py       # Site memory and assessment evidence
-│   ├── memory_migration.py     # Audited legacy JSON migration
-│   ├── memory_refresh.py       # Per-RPS Scene and Semantic refresh workers
-│   ├── routing.py              # Memory-aware model routing policy
-│   ├── runtime.py              # Planning workflow entrypoint
-│   ├── run_store.py            # SQLite state and stage coordination
-│   ├── agent_runtime.py        # Tool calling and shared budgets
-│   ├── planning_tools.py       # Planning diagnostics and operations
-│   ├── planning_search.py      # Layout and strategy optimization
-│   ├── scene_semantic_inference.py   # Multimodal inference glue
-│   └── planning_policy_release.py # Validated strategy publication
-├── src/
-│   ├── task_orchestration_agent.py   # Top orchestrator
-│   ├── environment_perception_agent.py   # scene-semantic memory construction
-│   ├── suitability_assessment_agent.py   # RCP suitability scoring
-│   ├── multi_scenario_evaluation_agent.py   # Scenario weights via LLM-AHP
-│   ├── phased_decision_making_agent.py   # Phased strategy and candidate scores
-│   └── review_agent.py         # Plan review and readjust signal
-├── tools/
-│   ├── base.py / registry.py   # Tool base class and registration
-│   ├── llm_ahp_tool.py         # AHP weights and consistency checks
-│   ├── rcpp_paths.py           # Workspace path helpers
-│   ├── data_flow_tool/         # SpatiaLite ingest
-│   ├── memory_construction_tool/   # Perception pipeline tools
-│   ├── multi_scenario_evaluation_tool/   # MCDA calculators
-│   └── review_tool/            # Review metrics tools
-├── training/                    # Reserved model experiment utilities
-├── evaluation/                  # Model evaluation and promotion utilities
-│   └── retrieval_ablation.py   # Eager vs. progressive retrieval experiment
-├── rcpp_cli/                    # Public CLI entrypoint and subcommands
-├── openspec/                    # Behavior specs and implementation checklists
-└── tests/                       # Rule, schema, routing, split, compatibility tests
-```
-
-See [`openspec/`](openspec/README.md) for behavior specifications and implementation checklists.
+| Component | Where to start |
+| --- | --- |
+| CLI | [Shell commands](rcpp_cli/app.py) and [split window](rcpp_cli/tui/) |
+| Multi-agent planning | [Six agents](src/), [workflow](rcpp_core/planning_workflow.py), and [runtime](rcpp_core/runtime.py) |
+| Strategy optimization | [Plan search](rcpp_core/planning_search.py), [strategy validation](rcpp_core/planning_policy_evolution.py), and [release](rcpp_core/planning_policy_release.py) |
+| Long-term memory | [Progressive retrieval](rcpp_core/graph_memory_repository.py), [PostGIS storage](rcpp_core/postgis_memory.py), and [spatial layers](rcpp_core/postgis_spatial.py) |
+| Run history | [SQLite checkpoints](rcpp_core/run_store.py) and [replay events](rcpp_core/runtime_events.py) |
+| Agent tools | [Tool implementations](tools/), [tool calls and budgets](rcpp_core/agent_runtime.py), and [routing](rcpp_core/routing.py) |
+| Configuration | [Data paths](configs/data_config.py) and [model registry](rcpp_core/model_registry.py) |
+| Experiments | [Training](training/), [evaluation](evaluation/), and [experiment scripts](experiments/) |
+| Verification | [Tests](tests/) and [behavior specifications](openspec/README.md) |
 
 ## Changelog
+
+### 2026-12-22 Split-Pane CLI and Offline Replay
+
+- Follow agents in a split window, reconnect to live runs, and replay saved events offline.
+- Updated the README with three animated demos, a shorter CLI guide, and links to key modules.
 
 ### 2026-12-13 Self-Evolving Phased Planning Strategies
 

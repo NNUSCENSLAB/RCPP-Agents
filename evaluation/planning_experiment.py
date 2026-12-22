@@ -1,5 +1,6 @@
 """空间留出、相同资源与搜索预算的规划策略实验。"""
 from __future__ import annotations
+from rcpp_core.runtime_events import emit
 
 from dataclasses import replace
 import json
@@ -21,6 +22,15 @@ def write_json(path, value):
     temp = path.with_suffix(path.suffix + ".tmp")
     temp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
     temp.replace(path)
+
+
+def _record_method_result(row, context, ahp):
+    if row["status"] == "completed":
+        emit("plan.final", plan=row["plan"], scenario=row["scenario"],
+             weights=row["search"].get("weights", ahp),
+             points={c.rps_id: c.coordinates for c in context.candidates})
+    emit("experiment.result", method=row["method"], status=row["status"],
+         delta=row.get("delta_utility"), scenario=row["scenario"])
 
 
 def cached_weights(scenario):
@@ -154,6 +164,7 @@ def run_experiment(context, output, *, seeds=(42, 43, 44), budget=50, policy_rou
     selections = []
     starting_policy = PlanningPolicy.from_dict(starting_release["policy"]) if starting_release else None
     for seed in seeds:
+        emit("experiment.seed", seed=seed, rounds=policy_rounds, budget=budget)
         policy_path = output / f"seed-{seed}/policy.json"
         start = perf_counter()
         meter = len(model.calls) if model else 0
@@ -166,6 +177,7 @@ def run_experiment(context, output, *, seeds=(42, 43, 44), budget=50, policy_rou
                                   max_evaluations=budget, proposer=model, policy_proposer=model,
                                   state_path=policy_path, **scenario_options)
         learned = PlanningPolicy.from_dict(evolved["policy"])
+        emit("policy.retained", version=learned.version, reason=evolved.get("stop_reason"))
         if publish_policy is not None and any(step["accepted"] for step in evolved["history"]):
             selections.append((seed, evolved))
         write_json(output / f"seed-{seed}/selected_policy.json", learned.to_dict())
@@ -182,8 +194,10 @@ def run_experiment(context, output, *, seeds=(42, 43, 44), budget=50, policy_rou
             baseline = ranked_plan(test, ahp)
             for method in ("A", "B", "C", "D", "D1", "D2"):
                 path = output / f"seed-{seed}/{scenario}/{method}.json"
+                emit("experiment.method", scenario=scenario, method=method, cached=path.exists())
                 if path.exists():
                     rows.append(json.loads(path.read_text(encoding="utf-8")))
+                    _record_method_result(rows[-1], test, ahp)
                     continue
                 before = len(model.calls) if model else 0
                 started = perf_counter()
@@ -232,6 +246,7 @@ def run_experiment(context, output, *, seeds=(42, 43, 44), budget=50, policy_rou
                            "cost_sensitivity": {**cost_sensitivity(test, plan, baseline, connection_costs), "parameter_source": cost_source}}
                 write_json(path, row)
                 rows.append(row)
+                _record_method_result(row, test, ahp)
     summary = []
     for scenario in SCENARIO_WEIGHTS:
         for method in ("A", "B", "C", "D", "D1", "D2"):
@@ -277,7 +292,10 @@ def run_experiment(context, output, *, seeds=(42, 43, 44), budget=50, policy_rou
 def command(args):
     if args.action == "prepare":
         return prepare_experiment(args)
-    context = FrozenPlanningContext.from_dict(json.loads(Path(args.context).read_text(encoding="utf-8")))
+    frozen = json.loads(Path(args.context).read_text(encoding="utf-8"))
+    context = FrozenPlanningContext.from_dict(frozen)
+    if frozen.get("area") and frozen.get("time_horizon"):
+        emit("task.bound", area=frozen["area"], period=frozen["time_horizon"], scenario="all")
     regions = getattr(args, "od_regions", None)
     substations = getattr(args, "substation_distances", None)
     if regions or substations:

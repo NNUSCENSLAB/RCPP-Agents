@@ -110,11 +110,55 @@ def default_poi_dir(workspace_dir: Union[str, Path, None] = None) -> Path:
     return root / REL_POI_SUBDIR
 
 
-def default_district_import_base() -> Path:
-    override = os.environ.get(ENV_RCPPAGENT_RAW_DATA_BASE)
+def district_slug(path):
+    path = Path(path)
+    files = list(path.glob("scene_semantic_memory_*_final.json"))
+    if len(files) == 1:
+        return files[0].stem[len("scene_semantic_memory_"):-len("_final")].lower()
+    roads = list((path / "roads").glob("*_roads.shp"))
+    if len(roads) == 1:
+        return roads[0].stem[:-6].lower()
+    return path.name.lower()
+
+
+def districts(workspace=None):
+    override = os.getenv(ENV_RCPPAGENT_RAW_DATA_BASE)
+    root = Path(workspace or workspace_path()) / "data"
     if override:
-        return Path(override).expanduser().resolve()
-    return workspace_path() / REL_DEFAULT_DISTRICT_DATA
+        paths = [Path(override).expanduser().resolve()]
+    elif (root / "RPS").is_dir():
+        paths = [root]
+    else:
+        paths = sorted(p for p in root.glob("*") if (p / "RPS").is_dir()
+                       or any(p.glob("scene_semantic_memory_*_final.json")))
+    result = {}
+    for path in paths:
+        slug = district_slug(path)
+        if slug in result:
+            raise ValueError(f"多个数据目录使用 {slug}，请用 RCPPAGENT_RAW_DATA_BASE 指定目录")
+        result[slug] = path.resolve()
+    return dict(sorted(result.items()))
+
+
+def resolve_area(area=None, workspace=None):
+    if area and area.strip():
+        return normalize_area_slug(area)
+    options = districts(workspace)
+    if len(options) == 1:
+        return next(iter(options))
+    hint = "，可选区域 " + ", ".join(options) if options else ""
+    raise ValueError("请指定 --area 或设置研究区数据目录" + hint)
+
+
+def default_district_import_base(area=None, workspace=None) -> Path:
+    if area is None and workspace is None:
+        override = os.environ.get(ENV_RCPPAGENT_RAW_DATA_BASE)
+        return Path(override).expanduser().resolve() if override else workspace_path() / REL_DEFAULT_DISTRICT_DATA
+    paths = districts(workspace)
+    slug = resolve_area(area, workspace)
+    if os.getenv(ENV_RCPPAGENT_RAW_DATA_BASE):
+        return next(iter(paths.values()))
+    return paths.get(slug, Path(workspace or workspace_path()) / "data" / slug)
 
 
 def normalize_area_slug(area: str) -> str:

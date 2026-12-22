@@ -19,7 +19,7 @@ def test_progress_reads_active_batch_without_changing_run(tmp_path, monkeypatch,
     workspace = run / "workspace"
     manifest = run / "manifest.json"
     _save(manifest, {"status": "running", "instruction": {
-        "area": "gulou", "architecture": "rcpp-agents", "comparison_pair_id": "hanjiang-complex-01",
+        "area": "east", "architecture": "rcpp-agents", "comparison_pair_id": "hanjiang-complex-01",
         "comparison_raw_candidates": [{}, {}], "workspace_dir": str(workspace),
         "planning_experience_version": "verified-v1"}})
     _save(batch / "batch-status.json", {"state": "running", "total": 3,
@@ -30,7 +30,7 @@ def test_progress_reads_active_batch_without_changing_run(tmp_path, monkeypatch,
         store.bind("workflow", run_id, {})
         store.save("workflow", run_id, {"next_step": "EnvironmentPerception",
                                         "state": {"scenario": "equity_oriented"}})
-    inputs = run / "inputs" / "gulou"
+    inputs = run / "inputs" / "east"
     _save(inputs / "scene_refresh_input.json", [{}])
     _save(inputs / "perception-shards-current" / "0.output.json", [{}])
     monkeypatch.setattr(progress, "_perception_counts",
@@ -50,13 +50,13 @@ def test_progress_reads_active_batch_without_changing_run(tmp_path, monkeypatch,
 
     assert main(["plan", "watch", "--batch-dir", str(batch), "--once"]) == 0
     line = capsys.readouterr().out
-    assert "南京市鼓楼区全区规划" in line and "汉江路复杂案例" in line and "场景已入库 1/2" in line
+    assert "east" in line and "汉江路复杂案例" in line and "场景已入库 1/2" in line
 
 
 def test_blocked_batch_keeps_failed_run_progress(tmp_path, monkeypatch, capsys):
     run_id = "first"
     run = tmp_path / "formal-results" / run_id
-    _save(run / "manifest.json", {"status": "failed", "instruction": {"area": "gulou"}})
+    _save(run / "manifest.json", {"status": "failed", "instruction": {"area": "east"}})
     _save(tmp_path / "batch-status.json", {
         "state": "blocked", "total": 2, "active": {"run_number": 1},
         "ended": [{"run_number": 1, "run_id": run_id, "architecture": "single-agent", "status": "failed"}],

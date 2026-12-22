@@ -1,4 +1,5 @@
 """按情景选择经同起点对照支持的规划策略。"""
+from rcpp_core.runtime_events import emit
 from collections import defaultdict
 from dataclasses import replace
 import json
@@ -205,6 +206,8 @@ def optimize_scenarios(development_tasks, validation_tasks, *, initial_weights, 
         return results
 
     validation_budget = max_evaluations - pair_budget
+    if not policy_proposer:
+        emit("policy.fixed", version=current.version, reason="using the fixed policy")
     for round_index in range(len(history), rounds if policy_proposer else 0):
         if stalls >= 2:
             break
@@ -242,6 +245,8 @@ def optimize_scenarios(development_tasks, validation_tasks, *, initial_weights, 
             version = f"r{round_index + 1}-c{index + 1}"
             if version == initial.version:
                 version = f"next-{version}"
+            if not proposals.keys() & by_scenario.keys():
+                emit("policy.rejected", version=version, reason="no applicable scenario proposal")
             for scenario in sorted(proposals.keys() & by_scenario.keys()):
                 proposal = ScenarioProposal.model_validate(proposals[scenario])
                 tasks = by_scenario[scenario]
@@ -258,6 +263,7 @@ def optimize_scenarios(development_tasks, validation_tasks, *, initial_weights, 
                     verified = VerifiedExperience(**experience.model_dump(), evidence=proof)
                     prior_key = proposal.revises_experience
                     if prior_key and (prior_key not in experiences or experiences[prior_key].stage != experience.stage):
+                        emit("policy.rejected", version=version, scenario=scenario, reason="invalid experience revision")
                         decisions[f"{version}/{scenario}"] = {"accepted": False, "reason": "invalid_experience_revision"}
                         continue
                     if prior_key:
@@ -266,10 +272,13 @@ def optimize_scenarios(development_tasks, validation_tasks, *, initial_weights, 
                 transfers = prev.transfers if proposal.transfers is None else proposal.transfers
                 revised = ScenarioRules(transfers=transfers, experiences=tuple(experiences.values()))
                 if revised == prev:
+                    emit("policy.rejected", version=version, scenario=scenario, reason="no verified rule change")
                     continue
                 rules = revised.model_dump(mode="json")
                 candidate = replace(current, version=version, parent_version=current.version,
                                     scenarios={**current.scenarios, scenario: rules})
+                emit("policy.proposed", round=round_index + 1, version=version, parent=current.version,
+                     scenario=scenario, operators=candidate.operators, transfers=rules.get("transfers"))
                 observed = assess(candidate, tasks, validation_budget, "validation")
                 changed = set(transfers).symmetric_difference(prev.transfers)
                 transfer_used = bool(changed) and any(
@@ -284,6 +293,7 @@ def optimize_scenarios(development_tasks, validation_tasks, *, initial_weights, 
                 decision.update(transfer_used=transfer_used, experience_used=experience_used)
                 if (changed and not transfer_used) or (proof and not experience_used):
                     decision.update(accepted=False, reason="strategy_change_not_used")
+                emit("policy.validated", version=version, scenario=scenario, **decision)
                 decisions[f"{version}/{scenario}"] = decision
                 if decision["accepted"]:
                     rank = (decision["reason"] == "quality", decision["delta"], decision["input_tokens_saved"])
@@ -296,6 +306,8 @@ def optimize_scenarios(development_tasks, validation_tasks, *, initial_weights, 
             current = replace(current, version=retained, parent_version=current.version,
                               scenarios={**current.scenarios, **{name: row[1] for name, row in winners.items()}})
         stalls = 0 if winners else stalls + 1
+        emit("policy.selected", round=round_index + 1, version=current.version, accepted=bool(winners),
+             winners={name: row[3] for name, row in winners.items()})
         history.append({"round": round_index + 1, "accepted": bool(winners),
                         "accepted_scenarios": {name: {**row[2], "candidate": row[3]} for name, row in winners.items()},
                         "retained_version": current.version, "decisions": decisions})

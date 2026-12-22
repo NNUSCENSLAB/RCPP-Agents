@@ -1,5 +1,6 @@
 """Scene→Semantic retrieval with durable per-RPS refresh receipts."""
 from __future__ import annotations
+from rcpp_core.runtime_events import emit, record_roads
 
 from dataclasses import asdict
 import json
@@ -57,6 +58,8 @@ class EnvironmentPerceptionAgent:
         if not rps_rows and not excluded:
             raise ValueError(f"No graph RPS is available for area={area}; run rcpp memory migrate")
         ids = [r["rps_id"] for r in rps_rows]
+        emit("sites.loaded", area=area, memory_store=getattr(repository, "backend", ""),
+             points={r["rps_id"]: [r.get("longitude"), r.get("latitude")] for r in rps_rows})
         records, events = repository.load_progressive_context(area, ids) if ids else ({}, [])
         # Fingerprints invalidate receipts after changing source data, model configuration or code.
         from rcpp_core.postgis_spatial import configured, source_revision
@@ -70,6 +73,7 @@ class EnvironmentPerceptionAgent:
                 "rcpp_core/prompts.py", "rcpp_core/memory_refresh.py", "rcpp_core/semantic_rules.py",
                 "rcpp_core/scene_semantic_inference.py", "rcpp_core/memory_schema.py")],
         }
+        record_roads(spatialite_context.get("road_network_shp"), area if configured() else None)
         if configured():
             revision["postgis_import"] = source_revision(area)
         quality = global_instruction.get("quality_inputs") or {}
@@ -89,6 +93,7 @@ class EnvironmentPerceptionAgent:
         for kind in ("scene", "semantic"):
             targets = [e for e in events if e["layer"] == kind and e["action"] == f"refresh_{kind}"]
             targets_by_layer[kind] = [e["rps_id"] for e in targets]
+            emit("memory.layer", layer=kind, targets=len(targets))
             groups = {}
             for event in targets:
                 rid = event["rps_id"]
@@ -131,6 +136,8 @@ class EnvironmentPerceptionAgent:
                                 "model": asdict(deployment) if deployment else "deterministic_rules",
                                 "route": {"rules_only": rules_only},
                             })
+                        emit("memory.batch", layer=kind, model=model_key, ids=list(jobs),
+                             count=min(len(selected), start + wave_size), total=len(selected))
                         outcomes = journal.execute_many(jobs, lambda pending: self._refresh(
                             kind, area, pending, worker_context, rps_rows))
                         append = repository.append_scene_memory if kind == "scene" else repository.append_semantic_memory
@@ -175,6 +182,9 @@ class EnvironmentPerceptionAgent:
             "semantic_refresh": len(targets_by_layer["semantic"]), "manual_review": len(pending),
             "execution_receipts_reused": journal_hits, "batch_size": batch_size,
         }
+        emit("memory.retrieved", summary=summary, stopped=[e["rps_id"] for e in stop],
+             pending=[e["rps_id"] for e in pending],
+             evidence=[[e["rps_id"], e["layer"], e["action"], e.get("reasons", [])] for e in events])
         out = path_output_environment_perception_agent()
         out.mkdir(parents=True, exist_ok=True)
         (out / f"progressive_retrieval_{area}_{run_id}.json").write_text(
