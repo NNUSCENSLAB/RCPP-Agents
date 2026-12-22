@@ -152,8 +152,7 @@ def snapshot(run_root, run_id=None, batch_dir=None):
 def _text(progress):
     fields = []
     if progress.get("area"):
-        fields.append("南京市鼓楼区全区规划" if progress["area"] == "gulou" and progress.get("case_id")
-                      else progress["area"])
+        fields.append(progress["area"])
     if architecture := progress.get("architecture"):
         fields.append(ARCHITECTURES.get(architecture, architecture))
     if case := progress.get("case_id"):

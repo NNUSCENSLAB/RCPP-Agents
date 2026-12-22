@@ -1,5 +1,6 @@
 """单机运行状态与业务阶段调度。"""
 from __future__ import annotations
+from rcpp_core.runtime_events import emit, stage_result
 
 from copy import deepcopy
 from dataclasses import dataclass
@@ -101,6 +102,8 @@ class StageCoordinator:
         while snapshot["next_step"] is not None:
             name = snapshot["next_step"]
             handler = self.nodes[name]
+            if self.namespace == "workflow":
+                emit("agent.started", agent=name, scenario=snapshot["state"].get("scenario"))
             if snapshot.get("pending_review"):
                 if review_response is None:
                     return snapshot
@@ -126,6 +129,15 @@ class StageCoordinator:
                         "status": "completed" if next_step is None else "running",
                         "events": snapshot["events"] + [event]}
             self.store.save(self.namespace, run_id, snapshot)
+            if self.namespace == "workflow":
+                stage_result(name, state)
+                emit("agent.completed", agent=name)
+            elif self.namespace == "planning" and name == "Review":
+                row = state["trace"][-1]
+                emit("candidate.evaluated", **{k: row.get(k) for k in
+                     ("attempt", "operator", "accepted", "evaluations", "utility", "best_utility", "delta", "review")},
+                     stage_deltas=(row.get("feedback") or {}).get("stage_deltas", []),
+                     experiences=row.get("used_experiences", []), invalid="error" in row)
             steps += 1
             if max_steps is not None and steps >= max_steps:
                 return snapshot

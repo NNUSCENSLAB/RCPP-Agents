@@ -1,5 +1,6 @@
 """结构化工具循环、按需委派和共享调用预算。"""
 from __future__ import annotations
+from rcpp_core.runtime_events import emit
 
 from dataclasses import dataclass
 from contextlib import nullcontext
@@ -85,6 +86,8 @@ class AgentRunner:
             omit_tools=None, complete_from_tools=None, tool_section=None):
         if len({tool.name for tool in tools}) != len(tools):
             raise ValueError("同一 Agent 的工具名称须唯一")
+        if parent:
+            emit("agent.delegated", agent=spec.name, parent=parent)
         definitions = [t.schema() for t in tools]
         definition = {"agent": spec.name, "instructions": spec.instructions, "task": task,
                       "tools": definitions, "output": spec.output_model.model_json_schema(),
@@ -121,6 +124,7 @@ class AgentRunner:
                 call = state["pending"][0]
                 function = call["function"]
                 budget.tool_calls += 1
+                emit("tool.started", agent=spec.name, tool=function["name"], call=call["id"])
                 try:
                     arguments = json.loads(function["arguments"])
                     if function["name"] in reused_diagnostics():
@@ -135,6 +139,10 @@ class AgentRunner:
                     raise
                 except Exception as exc:
                     output = {"error": f"{type(exc).__name__}: {exc}"}
+                emit("tool.completed", agent=spec.name, tool=function["name"], call=call["id"],
+                     failed=isinstance(output, dict) and "error" in output,
+                     summary={k: str(output[k])[:180] for k in ("summary", "suggested_operation", "best_utility",
+                              "accepted", "delta", "status") if isinstance(output, dict) and k in output})
                 state["events"].append({"agent": spec.name, "call_id": call["id"], "tool": function["name"],
                                         "arguments": function["arguments"], "result": output})
                 state["messages"].append({"role": "tool", "tool_call_id": call["id"],
@@ -179,7 +187,9 @@ class AgentRunner:
                     state.update(status="budget_exhausted", budget_reason="input_tokens")
                     self.store.save("agent", session_id, state)
                     raise AgentBudgetExceeded("规划输入 Token 预算用尽")
+                emit("model.started", agent=spec.name, number=budget.model_calls)
                 response = self.model.complete(messages, available)
+                emit("model.completed", agent=spec.name, tokens=(response.get("usage") or {}).get("prompt_tokens"))
             except AgentBudgetExceeded:
                 raise
             except Exception as exc:

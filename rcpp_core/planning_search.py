@@ -1,5 +1,6 @@
 """有预算的布局搜索与开发、验证任务隔离的策略优化。"""
 from __future__ import annotations
+from rcpp_core.runtime_events import emit, changes
 
 from dataclasses import dataclass, field, fields, replace
 import json
@@ -375,6 +376,8 @@ def optimize_plan(context: FrozenPlanningContext, scenario="balance_oriented", p
             if "error" in candidate:
                 raise ValueError(candidate["error"])
             plan = _plan(candidate["plan"])
+            emit("candidate.proposed", attempt=attempt, operator=candidate["operator"],
+                 changes=changes(state["best_plan"], plan), weights=candidate.get("weights"))
             if candidate["operator"] == "finish":
                 result = state["best_result"]
             else:
@@ -459,7 +462,15 @@ def optimize_plan(context: FrozenPlanningContext, scenario="balance_oriented", p
         {"Propose": "Review", "Review": lambda s: None if s["stop_reason"] else "Propose"},
         "Propose", store, namespace="planning", definition=identity)
     try:
+        saved = coordinator.snapshot(thread_id)
+        current = saved["state"] if saved else initial_state
+        emit("plan.initialized", scenario=scenario, policy=policy.version, task=thread_id,
+             budget=max_evaluations, attempts=current["attempt"], evaluations=current["evaluations"],
+             plan=current["best_plan"], utility=current["best_result"]["utility"],
+             weights=current["best_weights"], points={c.rps_id: c.coordinates for c in context.candidates})
         state = coordinator.run(thread_id, initial_state, max_steps=max_steps)["state"]
+        emit("search.ended", reason=state.get("stop_reason") or "paused", attempts=state["attempt"],
+             utility=state["best_result"]["utility"])
     finally:
         store.close()
     trace = json.loads(json.dumps(retained_changes(state["trace"], state["best_plan"])))
@@ -620,15 +631,19 @@ def optimize_policy(development_tasks, validation_tasks, policy=None, *, seed=42
                     candidate = replace(incumbent, weights=tuple(tuple(x) for x in rows), operators=order,
                                         version=version, parent_version=incumbent.version,
                                         hypothesis="根据开发任务的操作收益调整顺序，并测试一次权重转移")
+                emit("policy.proposed", version=version, parent=incumbent.version, round=round_id + 1,
+                     operators=candidate.operators, weights=candidate.weights)
                 dev_score, _ = assess(candidate, development_tasks)
                 score, runs = assess(candidate, validation_tasks)
                 usage = {k: (sum(r["usage"][k] for r in runs.values())
                              if all(r["usage"][k] is not None for r in runs.values()) else None)
                          for k in ("prompt_tokens", "completion_tokens", "cost_usd")}
+                emit("policy.validated", version=version, development=dev_score, validation=score)
                 candidates.append({"policy": candidate.to_dict(), "development_score": dev_score,
                                    "validation_score": score,
                                    "usage": usage})
             except Exception as exc:
+                emit("policy.rejected", version=version, reason=type(exc).__name__)
                 candidates.append({"version": version, "error": f"{type(exc).__name__}: {exc}"})
         valid = [c for c in candidates if "validation_score" in c]
         winner = max(valid, key=lambda c: c["validation_score"]) if valid else None
@@ -639,6 +654,8 @@ def optimize_policy(development_tasks, validation_tasks, policy=None, *, seed=42
             stalls = 0
         else:
             stalls += 1
+        emit("policy.selected", round=round_id + 1, version=incumbent.version, accepted=accepted,
+             validation=validation_score)
         history.append({"round": round_id + 1, "candidates": candidates, "accepted": accepted,
                         "retained_version": incumbent.version, "validation_score": validation_score})
         if path:

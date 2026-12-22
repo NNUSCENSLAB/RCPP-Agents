@@ -1,6 +1,7 @@
 """RCPP-Agents 的业务协作、图记忆接入与持久运行入口。"""
 
 from __future__ import annotations
+from rcpp_core.runtime_events import emit
 
 from dataclasses import replace
 import json
@@ -735,6 +736,7 @@ def _make_review_node(agent: ReviewAgent, max_iterations: int, repository: Graph
                     "issues": review_result.get("issues", []), "quality_gaps": review_result.get("quality_gaps", [])}
         if should_retry:
             feedback["target"] = "MultiScenarioEvaluation"
+        emit("review.result", **{k: feedback[k] for k in ("status", "score", "metrics", "issues", "quality_gaps")})
         review_result.update(plan_reference=ref, handoff=feedback)
         try:
             rdir = path_output_review_agent()
