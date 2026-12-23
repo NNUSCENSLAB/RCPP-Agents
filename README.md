@@ -12,7 +12,7 @@
 <table>
 <tr>
 <td width="44%" valign="middle">
-  <h3>🤝 Multi-Agent Planning</h3>
+  <h3>🤝 Long-Horizon Multi-Agent Planning</h3>
   <p>Six agents coordinate a long-horizon plan, review each phase, and adjust what comes next.</p>
 </td>
 <td width="56%" valign="middle">
@@ -21,7 +21,7 @@
 </tr>
 <tr>
 <td width="44%" valign="middle">
-  <h3>🔄 Strategy Evolution</h3>
+  <h3>🔄 Self-Evolving Planning Strategies</h3>
   <p>Agents use feedback to refine planning strategies and keep those that perform better on new tasks.</p>
 </td>
 <td width="56%" valign="middle">
@@ -30,7 +30,7 @@
 </tr>
 <tr>
 <td width="44%" valign="middle">
-  <h3>🧠 Long-Term Memory</h3>
+  <h3>🧠 Progressive Retrieval from Long-Term Memory</h3>
   <p>Agents share Scene–Semantic Memory across tasks, retrieving scene details first and semantic context only as needed.</p>
 </td>
 <td width="56%" valign="middle">
