@@ -11,29 +11,29 @@
 
 <table>
 <tr>
-<td width="55%" valign="middle">
-  <h3>🤝 Long-Horizon Multi-Agent Planning</h3>
-  <p>Give six specialized agents a complex planning task. They break it down, coordinate decisions across phases, and revise plans based on review feedback.</p>
+<td width="44%" valign="middle">
+  <h3>🤝 Multi-Agent Planning</h3>
+  <p>Six agents coordinate a long-horizon plan, review each phase, and adjust what comes next.</p>
 </td>
-<td width="45%" valign="middle">
+<td width="56%" valign="middle">
   <a href="docs/assets/demos/phased-planning.webp"><img src="docs/assets/demos/phased-planning.webp" alt="Six agents work through a simulated three-phase plan as the map updates." width="100%"></a>
 </td>
 </tr>
 <tr>
-<td width="55%" valign="middle">
-  <h3>🔄 Self-Evolving Planning Strategies</h3>
-  <p>Agents learn from previous attempts, experiment with new planning strategies, and keep the ones that perform better on unseen tasks.</p>
+<td width="44%" valign="middle">
+  <h3>🔄 Strategy Evolution</h3>
+  <p>Agents use feedback to refine planning strategies and keep those that perform better on new tasks.</p>
 </td>
-<td width="45%" valign="middle">
+<td width="56%" valign="middle">
   <a href="docs/assets/demos/policy-search.webp"><img src="docs/assets/demos/policy-search.webp" alt="Agents compare strategies on new tasks and apply the best-performing strategy to a simulated plan." width="100%"></a>
 </td>
 </tr>
 <tr>
-<td width="55%" valign="middle">
-  <h3>🧠 Progressive Retrieval from Long-Term Memory</h3>
-  <p>Agents share Scene–Semantic Memory across tasks. They check Scene Memory first and retrieve Semantic Memory only when needed, keeping unnecessary context out of the reasoning process.</p>
+<td width="44%" valign="middle">
+  <h3>🧠 Long-Term Memory</h3>
+  <p>Agents share Scene–Semantic Memory across tasks, retrieving scene details first and semantic context only as needed.</p>
 </td>
-<td width="45%" valign="middle">
+<td width="56%" valign="middle">
   <a href="docs/assets/demos/site-memory.webp"><img src="docs/assets/demos/site-memory.webp" alt="Agents retrieve a saved observation from Scene Memory before looking up related facts in Semantic Memory." width="100%"></a>
 </td>
 </tr>
