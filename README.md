@@ -1,5 +1,5 @@
 <h1 align="center">
-  RCPP-Agents<br>
+  <img src="docs/assets/rcpp-agents-icon.png" width="32" height="28" alt=""> RCPP-Agents<br>
   <sup><sub>A multi-agent CLI for long-horizon planning.</sub></sup>
 </h1>
 
